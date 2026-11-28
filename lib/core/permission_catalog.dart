@@ -54,6 +54,13 @@ class PermissionCatalog {
 
   static String labelFor(String permission) => _labels[permission] ?? permission;
 
+  /// Build a complete permission state without implicitly granting access.
+  /// Missing database rows always mean denied; explicit grants remain intact.
+  static Map<String, bool> initialState(Map<String, bool> persisted) => {
+        for (final permission in all)
+          permission.id: persisted[permission.id] ?? false,
+      };
+
   static const categoryLabels = <String, String>{
     'admin': 'الإدارة',
     'wallet': 'المحافظ والمالية',

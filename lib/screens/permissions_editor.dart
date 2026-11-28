@@ -34,11 +34,9 @@ Future<bool> showPermissionsEditor(
   }
   if (!context.mounted) return false;
 
-  final selected = Map<String, bool>.from(current);
-  // Default to granted so the owner can see the whole catalog at a glance.
-  for (final p in PermissionCatalog.all) {
-    selected.putIfAbsent(p.id, () => true);
-  }
+  // Missing permission rows are denied. Never turn an incomplete permission
+  // record into an implicit grant when the owner saves another checkbox.
+  final selected = PermissionCatalog.initialState(current);
 
   final saved = await showDialog<bool>(
     context: context,
@@ -63,7 +61,7 @@ Future<bool> showPermissionsEditor(
                   for (final permission in entry.value)
                     CheckboxListTile(
                       dense: true,
-                      value: selected[permission.id] ?? true,
+                      value: selected[permission.id] ?? false,
                       title: Text(permission.label),
                       subtitle: Text(permission.id, style: const TextStyle(fontSize: 11)),
                       onChanged: allowEdit
