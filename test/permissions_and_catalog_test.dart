@@ -42,6 +42,22 @@ void main() {
       final total = grouped.values.fold<int>(0, (sum, list) => sum + list.length);
       expect(total, PermissionCatalog.all.length);
     });
+
+    test('missing permission rows are denied, not implicitly granted', () {
+      final state = PermissionCatalog.initialState(const {});
+      expect(state.length, PermissionCatalog.all.length);
+      expect(state.values.every((granted) => !granted), isTrue);
+    });
+
+    test('explicit persisted grants and revocations are preserved', () {
+      final state = PermissionCatalog.initialState(const {
+        'orders.manage': true,
+        'wallet.adjust': false,
+      });
+      expect(state['orders.manage'], isTrue);
+      expect(state['wallet.adjust'], isFalse);
+      expect(state['admin.users.manage'], isFalse);
+    });
   });
 
   group('permissions catalog migration', () {
