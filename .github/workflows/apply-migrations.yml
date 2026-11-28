@@ -20,10 +20,6 @@ on:
         description: 'Only check connectivity, do not apply'
         type: boolean
         default: false
-      db_password:
-        description: 'Database password. Used only when SUPABASE_DB_URL is a bare password, to build the connection string. Leave empty otherwise.'
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -42,7 +38,6 @@ jobs:
       - name: Guard — secret present
         env:
           DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-          DB_PASSWORD: ${{ inputs.db_password }}
         run: |
           # Pasted values routinely carry a trailing newline, surrounding
           # quotes, or a "psql '...'" prefix; strip those before validating
@@ -86,13 +81,12 @@ jobs:
                 exit 1
               fi
               echo "::add-mask::$url"
-              [ -n "$DB_PASSWORD" ] && echo "::add-mask::$DB_PASSWORD"
               {
                 echo "SUPABASE_DB_REF<<EOF"
                 echo "$ref"
                 echo "EOF"
                 echo "SUPABASE_DB_PASSWORD<<EOF"
-                echo "${DB_PASSWORD:-$url}"
+                echo "$url"
                 echo "EOF"
               } >> "$GITHUB_ENV"
               echo "SUPABASE_DB_URL holds a bare password; the connection string will be built for project ${ref}."
