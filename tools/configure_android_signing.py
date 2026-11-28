@@ -8,11 +8,14 @@ the generated `android/app/build.gradle.kts` so that:
   * when the CI secret ANDROID_KEYSTORE_BASE64 is present, the release build is
     signed with the production keystore, whose passwords are read from the
     environment (never written into the Kotlin source);
-  * when it is absent, the build keeps the debug signing and still succeeds.
+  * debug builds may use the generated debug key;
+  * production release workflows can require the production keystore and fail
+    closed instead of silently producing a debug-signed release bundle.
 
 Environment:
-  ANDROID_KEYSTORE_BASE64    base64-encoded .jks contents (optional)
-  ANDROID_KEY_ALIAS          key alias (default: alfaeq)
+  ANDROID_KEYSTORE_BASE64          base64-encoded .jks contents
+  ANDROID_KEY_ALIAS                key alias (default: alfaeq)
+  REQUIRE_ANDROID_RELEASE_SIGNING  set to true to require keystore + passwords
 """
 from __future__ import annotations
 
@@ -57,14 +60,24 @@ def configure(gradle: pathlib.Path = GRADLE, keystore: pathlib.Path = KEYSTORE,
               keystore_b64: str | None = None) -> str:
     """Patch the Gradle file and return a short status message."""
     text = gradle.read_text()
+    require_signing = os.environ.get("REQUIRE_ANDROID_RELEASE_SIGNING", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    keystore_b64 = (keystore_b64 if keystore_b64 is not None
+                    else os.environ.get("ANDROID_KEYSTORE_BASE64", "")).strip()
+    if require_signing and not keystore_b64:
+        raise SystemExit("ANDROID_KEYSTORE_BASE64 is required; refusing to create a debug-signed release.")
+    if require_signing:
+        missing = [name for name in ("ALFAEQ_STORE_PASSWORD", "ALFAEQ_KEY_PASSWORD")
+                   if not os.environ.get(name, "").strip()]
+        if missing:
+            raise SystemExit("Missing required Android signing secret(s): " + ", ".join(missing))
     if MARKER in text:
         return "signing already configured"
 
     if "android {" not in text:
         raise SystemExit("unexpected build.gradle.kts layout")
 
-    keystore_b64 = (keystore_b64 if keystore_b64 is not None
-                    else os.environ.get("ANDROID_KEYSTORE_BASE64", "")).strip()
     if not keystore_b64:
         return "no keystore secret - using debug signing"
 
