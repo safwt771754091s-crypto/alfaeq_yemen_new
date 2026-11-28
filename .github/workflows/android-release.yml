@@ -53,11 +53,26 @@ jobs:
           ET.parse(path)
           print(f'Valid AndroidManifest.xml: {path.stat().st_size} bytes')
           PY
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('android/app/build.gradle.kts')
+          gradle = path.read_text()
+          default = 'targetSdk = flutter.targetSdkVersion'
+          if default in gradle:
+              gradle = gradle.replace(default, 'targetSdk = 36', 1)
+          elif 'targetSdk = 36' not in gradle:
+              raise SystemExit('Could not enforce Google Play target API 36 in generated Gradle config')
+          path.write_text(gradle)
+          print('Android targetSdkVersion pinned to API 36')
+          PY
 
       - name: Configure release signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ALFAEQ_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALFAEQ_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_ANDROID_RELEASE_SIGNING: 'true'
         run: python3 tools/configure_android_signing.py
 
       - name: Flutter pub get
