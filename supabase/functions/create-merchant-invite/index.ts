@@ -33,7 +33,9 @@ Deno.serve(async (req: Request) => {
 
   const { data: userData, error: userError } = await admin.auth.getUser(authHeader.slice(7).trim());
   if (userError || !userData.user) return json({ error: "unauthenticated" }, 401);
-  if (!isStaff(userData.user)) return json({ error: "forbidden" }, 403);
+  if (!isStaff(userData.user) && !(await hasStaffProfile(admin, userData.user.id))) {
+    return json({ error: "forbidden" }, 403);
+  }
 
   const body = await req.json().catch(() => ({}));
   const label = String(body?.label ?? "").trim().slice(0, 200);
@@ -62,6 +64,23 @@ function isStaff(user: { app_metadata?: Record<string, unknown> }): boolean {
   const meta = user.app_metadata ?? {};
   return meta.app_role === "owner" || meta.app_role === "admin" || meta.app_role === "developer" ||
     meta.owner === true || meta.admin === true || meta.developer === true;
+}
+
+// The app persists roles in public.users, not in auth app_metadata, so a staff
+// member whose token carries no app_role claim must still be recognised here.
+async function hasStaffProfile(
+  admin: ReturnType<typeof createClient>,
+  uid: string,
+): Promise<boolean> {
+  const { data, error } = await admin
+    .from("users")
+    .select("role,admin,owner,developer")
+    .eq("uid", uid)
+    .maybeSingle();
+  if (error || !data) return false;
+  const role = String((data as { role?: unknown }).role ?? "");
+  return data.owner === true || data.admin === true || data.developer === true ||
+    ["owner", "admin", "developer"].includes(role);
 }
 
 async function resolveBaseUrl(admin: ReturnType<typeof createClient>, requested: unknown): Promise<string> {

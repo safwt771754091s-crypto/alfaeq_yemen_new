@@ -19,30 +19,8 @@ jobs:
       - name: Create Android platform
         run: |
           flutter create . --platforms android --org com.alfaeq
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('android/app/src/main/AndroidManifest.xml')
-          text = path.read_text()
-          permissions = (
-              '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n'
-              '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n'
-              '    <uses-permission android:name="android.permission.CAMERA" />\n'
-              '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
-          )
-          if 'android.permission.ACCESS_FINE_LOCATION' not in text:
-              marker = '    <application'
-              if marker not in text:
-                  raise SystemExit('AndroidManifest.xml does not contain the expected application tag')
-              text = text.replace(marker, permissions + marker, 1)
-          path.write_text(text)
-          PY
-          python3 - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-          path = Path('android/app/src/main/AndroidManifest.xml')
-          ET.parse(path)
-          print(f'Valid AndroidManifest.xml: {path.stat().st_size} bytes')
-          PY
+          pip install --quiet Pillow
+          python3 tools/configure_android_manifest.py
           grep -q 'android.permission.ACCESS_FINE_LOCATION' android/app/src/main/AndroidManifest.xml
       - name: Dependencies
         run: flutter pub get

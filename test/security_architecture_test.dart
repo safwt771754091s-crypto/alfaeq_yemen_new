@@ -1040,5 +1040,78 @@ void main() {
       expect(account, contains('const ContactUsPage()'));
       expect(account, contains('تواصل معنا'));
     });
+
+    test('account deletion is available in-app and on the public site', () {
+      // Google Play requires both surfaces for any app that creates accounts.
+      final account = File('lib/screens/account_center_page.dart').readAsStringSync();
+      expect(account, contains('حذف الحساب نهائياً'));
+      expect(account, contains('_confirmDeleteAccount'));
+      expect(account, contains('_auth.deleteAccount()'));
+
+      final auth = File('lib/services/auth_service.dart').readAsStringSync();
+      expect(auth, contains("functions.invoke('delete-account')"));
+      expect(
+        auth.indexOf("functions.invoke('delete-account')") < auth.indexOf('await signOut();', auth.indexOf('deleteAccount')),
+        isTrue,
+        reason: 'the session token must still be valid when the function is called',
+      );
+
+      final fn = File('supabase/functions/delete-account/index.ts').readAsStringSync();
+      expect(fn, contains('auth.getUser(token)'),
+          reason: 'target must come from the verified token, never the request body');
+      expect(fn, isNot(contains('body.uid')), reason: 'no caller-supplied target id');
+      expect(fn, contains('owner_account_protected'));
+      expect(fn, contains('admin.auth.admin.deleteUser'));
+      expect(fn, contains("from(\"account_deletions\")"));
+
+      final page = File('store/site/delete-account.html').readAsStringSync();
+      expect(page, contains('حذف الحساب'));
+      expect(page, contains('/functions/v1/delete-account'));
+      expect(page, isNot(contains('service_role')));
+      expect(page, contains('config.js'),
+          reason: 'the project reference is injected at deploy time, not committed');
+
+      final privacy = File('store/site/privacy.html').readAsStringSync();
+      expect(privacy, contains('delete-account.html'));
+      final index = File('store/site/index.html').readAsStringSync();
+      expect(index, contains('delete-account.html'));
+    });
+
+    test('deleting an auth user removes the profile and its cascades', () {
+      // public.users.uid is text and has no FK to auth.users, so without the
+      // mirror delete trigger every user-owned row survived "deletion".
+      final migration =
+          File('supabase/migrations/20261201020000_account_deletion_v1.sql').readAsStringSync();
+      expect(migration, contains('on_auth_user_deleted_profile'));
+      expect(migration, contains('after delete on auth.users'));
+      expect(migration, contains('delete from public.users where uid = old.id::text'));
+      expect(migration, contains('security definer'));
+      expect(migration, contains("set search_path = ''"),
+          reason: 'SECURITY DEFINER requires an explicit search_path');
+    });
+
+    test('the Android manifest pins the store identity and permissions', () {
+      final tool = File('tools/configure_android_manifest.py').readAsStringSync();
+      expect(tool, contains('android.permission.INTERNET'),
+          reason: 'the Flutter template declares no permissions in the release manifest');
+      expect(tool, contains('APP_LABEL = "الفائق يمن"'));
+      expect(tool, contains('ic_launcher_foreground'));
+
+      final label = RegExp(r'APP_LABEL = "([^"]+)"').firstMatch(tool)?.group(1);
+      expect(label, isNot(contains('_')), reason: 'the package name must not leak into the launcher');
+
+      // Every workflow that generates the Android project must run the tool,
+      // otherwise the fix silently disappears from the shipped AAB.
+      for (final name in [
+        'android-release.yml',
+        'build_apk.yml',
+        'flutter_build.yml',
+      ]) {
+        final workflow = File('.github/workflows/$name').readAsStringSync();
+        if (!workflow.contains('flutter create . --platforms android')) continue;
+        expect(workflow, contains('tools/configure_android_manifest.py'),
+            reason: '$name regenerates android/ and must re-apply the manifest');
+      }
+    });
   });
 }

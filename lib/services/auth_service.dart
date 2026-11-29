@@ -255,6 +255,30 @@ class AuthService {
     }
   }
 
+  /// Permanently deletes the signed-in account and every row that cascades from
+  /// it. Required by Google Play for apps with in-app accounts.
+  ///
+  /// The Edge Function resolves the target from the session token, so this can
+  /// only ever delete the caller. It runs before signOut: deleting the auth row
+  /// invalidates the token the function needs.
+  Future<void> deleteAccount() async {
+    final user = currentUser;
+    if (user == null) {
+      throw StateError('لا يوجد حساب مسجل الدخول.');
+    }
+    final response = await SupabaseService.client.functions.invoke('delete-account');
+    final data = response.data;
+    final failed = response.status != 200 || (data is Map && data['ok'] != true);
+    if (failed) {
+      final reason = data is Map ? (data['error'] ?? data['message']) : null;
+      if (reason == 'owner_account_protected') {
+        throw StateError('لا يمكن حذف حساب مالك المنصة.');
+      }
+      throw StateError('تعذر حذف الحساب. تواصل مع الدعم.');
+    }
+    await signOut();
+  }
+
   Future<Map<String, dynamic>> claims({bool forceRefresh = true}) async {
     final user = currentUser;
     if (user == null) return const {};
