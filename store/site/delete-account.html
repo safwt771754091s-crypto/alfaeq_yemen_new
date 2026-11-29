@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>حذف الحساب — الفائق يمن</title>
+<meta name="description" content="طلب حذف حسابك وبياناتك نهائياً من تطبيق الفائق يمن.">
+<style>
+:root{--navy:#0A2540;--blue:#0D6EFD;--gold:#FFC107;--danger:#C62828}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Segoe UI",Tahoma,Arial,sans-serif;background:#F5F8FF;color:#1a2233;line-height:1.9}
+header{background:linear-gradient(135deg,var(--blue),var(--navy));color:#fff;padding:36px 20px;text-align:center}
+header h1{margin:0;font-size:30px;font-weight:900}
+header p{margin:8px 0 0;opacity:.9}
+main{max-width:860px;margin:0 auto;padding:24px 18px 64px}
+.card{background:#fff;border:1px solid #E2E8F4;border-radius:14px;padding:22px;margin:16px 0}
+h2{color:var(--navy);font-size:20px;margin:0 0 10px}
+ul{margin:8px 0;padding-inline-start:22px}
+li{margin:4px 0}
+.muted{color:#667085;font-size:14px}
+a{color:var(--blue)}
+label{display:block;font-weight:700;margin:14px 0 6px}
+input,textarea{width:100%;padding:12px;border:1px solid #CBD5E1;border-radius:10px;font:inherit;background:#fff}
+button{margin-top:18px;width:100%;padding:14px;border:0;border-radius:10px;background:var(--danger);color:#fff;font:inherit;font-weight:800;cursor:pointer}
+button:disabled{opacity:.55;cursor:not-allowed}
+.note{background:#FFF7E6;border:1px solid #FFE0A3;border-radius:10px;padding:12px;font-size:14px}
+#result{margin-top:16px;font-weight:700;display:none;padding:12px;border-radius:10px}
+#result.ok{display:block;background:#E8F5E9;color:#1B5E20}
+#result.err{display:block;background:#FDECEA;color:#B71C1C}
+footer{text-align:center;padding:20px;color:#667085;font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <h1>حذف الحساب — الفائق يمن</h1>
+  <p>آخر تحديث: نوفمبر 2026</p>
+</header>
+<main>
+
+  <div class="card">
+    <h2>حذف الحساب من داخل التطبيق</h2>
+    <p>أسرع طريقة: افتح تطبيق <strong>الفائق يمن</strong> ← تبويب <strong>أنا</strong> ←
+    <strong>الأمان والحساب</strong> ← <strong>حذف الحساب نهائياً</strong>، ثم اكتب كلمة
+    «حذف» للتأكيد. يُنفَّذ الحذف فوراً.</p>
+  </div>
+
+  <div class="card">
+    <h2>حذف الحساب من هذه الصفحة</h2>
+    <p>إن لم يكن التطبيق متاحاً لديك، أدخل البريد الإلكتروني المسجّل وكلمة المرور
+    أدناه. تُحذف بياناتك فوراً عند التحقق من ملكية الحساب.</p>
+    <form id="delForm" novalidate>
+      <label for="email">البريد الإلكتروني</label>
+      <input id="email" name="email" type="email" autocomplete="email" required
+             placeholder="you@example.com">
+      <label for="password">كلمة المرور</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button id="submitBtn" type="submit">حذف حسابي نهائياً</button>
+    </form>
+    <div id="result" role="status" aria-live="polite"></div>
+    <div class="note" style="margin-top:16px">
+      لأمان حسابك: لا تُرسل كلمة المرور عبر واتساب أو البريد. تُستخدم هنا فقط
+      للتحقق من ملكيتك للحساب، ولا يتم تخزينها.
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>ما الذي يُحذف؟</h2>
+    <ul>
+      <li>بيانات الحساب: الاسم، البريد الإلكتروني، رقم الهاتف، الصورة الشخصية.</li>
+      <li>الطلبات والمشتريات، والمحفظة ورصيدها وسجلّ العمليات.</li>
+      <li>اللحظات والريلز والتعليقات والإعجابات والمتابعات والمحادثات.</li>
+      <li>المنتجات والمتاجر وطلبات الانضمام كتاجر أو مندوب.</li>
+      <li>الرموز والأسرار المستخدمة لتسجيل الدخول إلى التطبيق.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>ما الذي يُحتفظ به ولفترة كم؟</h2>
+    <p>نحتفظ بسجلّ تقني واحد يفيد بأن الحساب قد حُذف (البريد الإلكتروني وتاريخ
+    الحذف) لمدة <strong>90 يوماً</strong>، لأغراض منع إساءة الاستخدام والالتزام
+    بالمحاسبة. لا نحتفظ بأي محتوى أو بيانات معاملات بعد الحذف، عدا ما تُلزمنا به
+    القوانين السارية (مثل مستندات المحاسبة الضريبية) ولفترة القصوى المنصوص عليها
+    قانوناً فقط.</p>
+  </div>
+
+  <div class="card">
+    <h2>المساعدة</h2>
+    <p>إذا تعذّر الحذف من هذه الصفحة، تواصل مع الدعم:
+    <a href="mailto:alfaeqyemen@gmail.com">alfaeqyemen@gmail.com</a>.
+    نستجيب خلال 30 يوماً كحد أقصى.</p>
+  </div>
+
+</main>
+<footer>الفائق يمن — <a href="privacy.html">سياسة الخصوصية</a></footer>
+
+<script src="config.js"></script>
+<script>
+// config.js defines window.ALFAEQ_SUPABASE_*; it is generated at deploy time so
+// the page never hardcodes a project reference.
+(function () {
+  var form = document.getElementById("delForm");
+  var btn = document.getElementById("submitBtn");
+  var result = document.getElementById("result");
+
+  function config() {
+    return {
+      url: (window.ALFAEQ_SUPABASE_URL || "").replace(/\/+$/, ""),
+      key: window.ALFAEQ_SUPABASE_KEY || ""
+    };
+  }
+
+  function show(kind, message) {
+    result.className = kind;
+    result.textContent = message;
+  }
+
+  form.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var email = document.getElementById("email").value.trim();
+    var password = document.getElementById("password").value;
+    if (!email || !password) {
+      show("err", "أدخل البريد الإلكتروني وكلمة المرور.");
+      return;
+    }
+    var settings = config();
+    if (!settings.url || !settings.key) {
+      show("err", "خدمة الحذف غير مهيأة على هذه الصفحة. راسلنا على alfaeqyemen@gmail.com.");
+      return;
+    }
+    if (!window.confirm("سيُحذف حسابك وبياناتك نهائياً ولا يمكن التراجع. متابعة؟")) return;
+
+    btn.disabled = true;
+    btn.textContent = "جارٍ الحذف…";
+    try {
+      // Exchange credentials for a real session so the function receives a
+      // verifiable JWT. The password is used here only and never stored.
+      var authResponse = await fetch(settings.url + "/auth/v1/token?grant_type=password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "apikey": settings.key },
+        body: JSON.stringify({ email: email, password: password })
+      });
+      if (!authResponse.ok) {
+        throw new Error("بيانات الدخول غير صحيحة، أو الحساب غير موجود.");
+      }
+      var session = await authResponse.json();
+
+      var deleteResponse = await fetch(settings.url + "/functions/v1/delete-account", {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer " + session.access_token,
+          "apikey": settings.key,
+          "Content-Type": "application/json"
+        },
+        body: "{}"
+      });
+      var payload = await deleteResponse.json().catch(function () { return {}; });
+      if (!deleteResponse.ok || payload.ok !== true) {
+        if (payload.error === "owner_account_protected") {
+          throw new Error("لا يمكن حذف حساب مالك المنصة من هذه الصفحة.");
+        }
+        throw new Error("تعذّر إتمام الحذف. راسلنا على alfaeqyemen@gmail.com.");
+      }
+      form.reset();
+      show("ok", "تم حذف حسابك وبياناتك نهائياً. شكراً لاستخدامك الفائق يمن.");
+    } catch (error) {
+      show("err", error.message || "تعذّر إتمام الحذف.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "حذف حسابي نهائياً";
+    }
+  });
+})();
+</script>
+</body>
+</html>

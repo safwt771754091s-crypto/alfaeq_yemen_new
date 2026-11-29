@@ -250,6 +250,70 @@ class _AccountCenterPageState extends State<AccountCenterPage> {
     if (ok == true) await _auth.signOut();
   }
 
+  /// Irreversible: requires the user to type the confirmation word so a stray
+  /// tap in the account list cannot wipe the account.
+  Future<void> _confirmDeleteAccount() async {
+    final controller = TextEditingController();
+    var deleting = false;
+    const confirmation = 'حذف';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('حذف الحساب نهائياً'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('سيُحذف حسابك وطلباتك ومحفظتك وكل بياناتك نهائياً، '
+                    'ولا يمكن استرجاعها بعد التأكيد.'),
+                const SizedBox(height: 12),
+                Text('اكتب كلمة "$confirmation" للتأكيد:',
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: controller,
+                  autofocus: true,
+                  decoration: const InputDecoration(border: OutlineInputBorder()),
+                  onChanged: (_) => setDialogState(() {}),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: deleting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: controller.text.trim() == confirmation && !deleting
+                    ? () {
+                        setDialogState(() => deleting = true);
+                        Navigator.pop(ctx, true);
+                      }
+                    : null,
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFFC62828)),
+                child: Text(deleting ? 'جارٍ الحذف…' : 'حذف نهائي'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (ok != true) {
+      controller.dispose();
+      return;
+    }
+    controller.dispose();
+    try {
+      await _auth.deleteAccount();
+      if (mounted) _toast('تم حذف الحساب. نأسف لرحيلك.');
+    } catch (e) {
+      if (mounted) _toast('$e'.replaceFirst('Bad state: ', ''));
+    }
+  }
+
   Future<void> _about() async {
     await showDialog<void>(
       context: context,
@@ -316,6 +380,9 @@ class _AccountCenterPageState extends State<AccountCenterPage> {
                 _tile(Icons.person_outline, 'تعديل الملف الشخصي', onTap: _editProfile),
                 _tile(Icons.lock_outline, 'تغيير كلمة المرور', onTap: _changePassword),
                 _tile(Icons.alternate_email, 'تغيير البريد الإلكتروني', subtitle: _email, onTap: _changeEmail),
+                _tile(Icons.delete_forever_outlined, 'حذف الحساب نهائياً',
+                    subtitle: 'يمسح بياناتك ولا يمكن التراجع',
+                    onTap: _confirmDeleteAccount),
               ]),
               _group('اعمل معنا', [
                 _tile(Icons.storefront_outlined, 'انضم كتاجر', subtitle: 'افتح متجرك على الفائق يمن', onTap: () => _open(const MerchantApplicationPage())),
