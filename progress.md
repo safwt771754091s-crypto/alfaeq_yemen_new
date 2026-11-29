@@ -599,3 +599,22 @@ admin scope, so secret timestamps cannot be listed (403).
 Nothing in the backfill has run against production. When the secret is replaced with a real
 service-role key, run the workflow with `limit=2` first, confirm those two URLs return
 `max-age=31536000`, then `limit=0` for the remaining 983.
+
+## Investor deck shipped (2026-11-29, PR #241 -> 66160448)
+
+`docs/marketing/alfaeq-yemen-investor-deck.pdf` — 10 pages, A4 landscape, Arabic RTL.
+Plus `build_deck.py` + `build_mockups.py` so it can be regenerated when numbers change.
+
+Verified content: 3,892 products (production count), 74 screens, 34 services, 6 service
+lines. Deliberately contains no GMV/revenue/user/growth projections — page 7 states that
+commercial traction is early and that this round funds it.
+
+Screens are reconstructions from real brand tokens (`#0B6E4F`, `#F7F9F8`, Noto Sans Arabic)
+and live catalogue rows, not authenticated captures: `AuthGate` returns `LoginPage` for
+anonymous visitors and there is no guest path.
+
+Verification: 10 pages / A4 confirmed; Arabic text layer present on every page; every page
+OCR'd with `tesseract -l ara` to prove glyphs render (no tofu); content bbox measured on all
+10 pages (81 pt margins, no overflow, no footer collision); 3 phone images confirmed embedded
+via `pdfimages -list`. Two defects found and fixed during review: `(RTL)` parenthesised text
+inverted in bidi, and screen/service counts initially cited as 70/35 instead of 74/34.
