@@ -70,16 +70,45 @@ Deno.serve(async (req: Request) => {
   }
 
   // Record the intent before deleting: once auth.users cascades, this row is the
-  // only trace that the account ever existed.
-  await admin.from("account_deletions").insert({
+  // only trace that the account ever existed. A missing table must not block a
+  // deletion the user is entitled to, but it must not disappear silently either:
+  // without this log the endpoint reports success and leaves no record at all.
+  const { error: auditError } = await admin.from("account_deletions").insert({
     uid: user.id,
     email: user.email ?? null,
     requested_via: "self_service",
     deleted_at: new Date().toISOString(),
   });
+  if (auditError) {
+    console.error("account_deletions insert failed; deletion proceeding without an audit row", {
+      uid: user.id,
+      code: auditError.code,
+      message: auditError.message,
+    });
+  }
 
   const { error: deleteError } = await admin.auth.admin.deleteUser(user.id);
   if (deleteError) return json({ error: "delete_failed" }, 500);
 
-  return json({ ok: true, deleted: true });
+  // The profile row and everything cascading from it belong to the deleted
+  // account. Migration 20261201020000 installs a trigger that removes it, but a
+  // deletion must not depend on that trigger being deployed: without it the
+  // account is gone from auth while its profile, orders and wallet rows survive.
+  // Remove it explicitly. A failure here is reported, not fatal: the auth row is
+  // already gone, so answering 500 would tell the user the deletion failed when
+  // it did not, and their token no longer works to retry.
+  const { error: profileDeleteError } = await admin
+    .from("users")
+    .delete()
+    .eq("uid", user.id);
+  if (profileDeleteError) {
+    console.error("profile delete after account deletion failed", {
+      uid: user.id,
+      code: profileDeleteError.code,
+      message: profileDeleteError.message,
+    });
+    return json({ ok: true, deleted: true, profile_removed: false });
+  }
+
+  return json({ ok: true, deleted: true, profile_removed: true });
 });
