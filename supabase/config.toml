@@ -24,3 +24,31 @@ verify_jwt = false
 # non-JWT publishable keys.
 [functions.request-password-reset]
 verify_jwt = false
+
+# These three are deployed but were missing here, so their exposure depended on
+# the platform default rather than on a decision. Each verifies identity inside
+# the function (admin-users and developer-control check role, not just a token;
+# ai-gateway checks the session), so verify_jwt = false is safe and deliberate.
+[functions.admin-users]
+verify_jwt = false
+
+[functions.developer-control]
+verify_jwt = false
+
+[functions.ai-gateway]
+verify_jwt = false
+
+# Same reasoning: deployed, self-authenticating, and previously absent here.
+# delete-account and create-merchant-invite call getUser; the event gateway
+# requires a bearer session; the WhatsApp webhook verifies Meta's signature.
+[functions.automation-event-gateway]
+verify_jwt = false
+
+[functions.create-merchant-invite]
+verify_jwt = false
+
+[functions.delete-account]
+verify_jwt = false
+
+[functions.whatsapp-webhook]
+verify_jwt = false

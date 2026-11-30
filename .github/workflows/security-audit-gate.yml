@@ -62,6 +62,24 @@ jobs:
             fi
           done
 
+      - name: Check unauthenticated functions for an allowlisted redirect
+        shell: bash
+        run: |
+          set -euo pipefail
+          # request-password-reset is public by design and forwards a
+          # caller-supplied redirectTo into admin.generateLink. If that value is
+          # passed through unchecked, an attacker can have the recovery token
+          # appended to a URL they control. Any such function must sanitize it.
+          for f in supabase/functions/*/index.ts; do
+            [ -f "$f" ] || continue
+            if grep -qE 'generateLink' "$f"; then
+              if ! grep -qE 'safeRedirect|ALLOWED_REDIRECT' "$f"; then
+                echo "::error file=$f::generateLink with an unsanitized redirect target."
+                exit 1
+              fi
+            fi
+          done
+
       - name: Produce audit manifest
         shell: bash
         run: |
