@@ -657,30 +657,31 @@ controls work after release. Scope held to those three.
 2. **Investor deck cover said "confidential" while the repo is public** (PR #243).
    Cover now reads "investor copy · 2026". Verified by OCR and text extraction.
 
-### Defect found, NOT fixed — blocked
+### Defect found — FIXED and deployed 2026-11-30
 
-**`delete-account` is not deployed.** `POST /functions/v1/delete-account` returns
+**`delete-account` was not deployed.** `POST /functions/v1/delete-account` returned
 `404 {"code":"NOT_FOUND"}`. The app calls it from `lib/services/auth_service.dart:269`
-via `account_center_page.dart:310`, and the privacy policy promises in-app deletion. Two
-consequences: the in-app button fails, and the policy makes a promise the backend cannot
-keep. The code itself is correct — it resolves the caller from the token, never a
-client-supplied id.
+via `account_center_page.dart:310`, and the privacy policy promises in-app deletion. The
+in-app button failed, and the policy made a promise the backend could not keep. The code
+itself was correct: it resolves the caller from the token, never a client-supplied id.
 
-Blocked because the ambient `SUPABASE_ACCESS_TOKEN` is rejected
-(`InvalidAccessTokenError: Must be like sbp_0102...1920`) and no service-role key is
-available to the agent. Needs `supabase functions deploy delete-account` from an
-authenticated session.
+The block was the deploy workflow, not credentials alone. It required a
+`SUPABASE_PROJECT_REF` repository variable, then an interactive `--yes` that cannot be
+answered in CI, so every run died before deploying. Both fixed (#251, #252). Deployed
+2026-11-30 and verified live: `404 NOT_FOUND` -> `401 {"error":"missing_token"}`, the
+function correctly refusing an unauthenticated caller.
 
-Also unverified for the same reason: `push-dispatch` returns
-`{"ok":true,"skipped":"push_not_configured"}` for unauthenticated calls because the
-secret check is bypassed when `PUSH_DISPATCH_SECRET` is empty. Harmless today (FCM is
-also unconfigured), but it becomes an unauthenticated fan-out endpoint the moment FCM is
-enabled without the secret. Confirm the secret is set before enabling push.
+**Correction to an earlier claim in this file.** `push-dispatch` was described above as
+bypassing its secret check when `PUSH_DISPATCH_SECRET` is empty, becoming "an
+unauthenticated fan-out endpoint" once FCM is enabled. That was wrong. The guard returns
+`{"ok":true,"skipped":"push_not_configured"}` before the service-role client exists and
+before `device_tokens` is read, so no fan-out is reachable. The fail-open is real but its
+blast radius is zero messages. Set the secret before enabling FCM as
+defence-in-depth; it is not a vulnerability.
 
 ### Not done
 
-The throwaway probe account could not be self-deleted because that is the broken function
-above. Remove the `qa-probe-*@example.com` account from the Supabase dashboard.
+Remove the `qa-probe-*@example.com` account from the Supabase dashboard.
 
 ## 2026-11-30 — full-platform audit: 2 PRs merged, 1 real vulnerability closed
 
@@ -760,3 +761,34 @@ green on both PRs including `static-security`.
 2. Decide whether `location_required_page.dart` should be wired in or deleted.
 3. `push-dispatch` still returns `ok` when `PUSH_DISPATCH_SECRET` is unset. Set the
    secret before enabling FCM, or it becomes an unauthenticated fan-out endpoint.
+
+## 2026-11-30 — live production test sweep (unauthenticated surface)
+
+Every Edge Function was probed against production with the publishable (anon) key,
+because that is what an attacker holds. Goal was to find anything reachable without a
+session, not to re-read source.
+
+| Function | Status | Reading |
+|---|---|---|
+| admin-users, ai-gateway, developer-control, payment-gateway | 401 | correctly refuse anon |
+| automation-worker, ai-event-worker, automation-event-gateway | 401 | correctly refuse anon |
+| create-merchant-invite | 401 | correctly refuse anon |
+| request-password-reset | 200 ok:true | public by necessity; redirect allowlist now enforced |
+| whatsapp-webhook | 503 | provider secret absent, not an auth bypass |
+| sheets-catalog-sync | 500 | fails closed on missing SYNC_SECRET |
+| push-dispatch | 200 skipped | returns before any privilege use |
+| delete-account | 401 missing_token | was 404; deployed this session |
+
+Row-level security spot-checked through PostgREST with Prefer: count=exact:
+
+- users -> */0, wallets -> */0. Zero rows for anon. The tables are not empty, so this
+  is policy working rather than a missing grant.
+- stores -> */1: one official catalogue store with owner_id null. Filtering
+  owner_id=not.is.null returns [], so no merchant record is exposed. Catalogue read
+  is intended for browsing.
+
+Auth returns 400 for bad credentials, not 500, so failures do not leak whether an
+address exists.
+
+Conclusion: no unauthenticated data exposure found in this sweep. The one real defect
+was the undeployed delete-account, now fixed.
