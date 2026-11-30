@@ -152,7 +152,9 @@ class _MiniProgramsPageState extends State<MiniProgramsPage> {
       return;
     }
     await const MiniProgramsService().registerUse(program.id);
+    if (!mounted) return;
     await Navigator.push(context, MaterialPageRoute(builder: (_) => destination));
+    if (!mounted) return;
     await _load();
   }
 

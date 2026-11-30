@@ -450,21 +450,23 @@ class _DirectChatPageState extends State<DirectChatPage> {
                   IconButton(
                     tooltip: 'تحويل مبلغ',
                     onPressed: () async {
+                      final messenger = ScaffoldMessenger.of(context);
                       final sent = await showSendTransferSheet(
                         context,
                         threadId: widget.threadId,
                         toUid: _peer!.uid,
                         toName: _peer!.name,
                       );
-                      if (sent && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم التحويل ✅')));
+                      if (sent && mounted) messenger.showSnackBar(const SnackBar(content: Text('تم التحويل ✅')));
                     },
                     icon: const Icon(Icons.send_to_mobile, color: Color(0xFF07C160)),
                   ),
                 IconButton(
                   tooltip: 'حزمة حمراء',
                   onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
                     final sent = await showSendRedPacketSheet(context, threadId: widget.threadId);
-                    if (sent && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم إرسال الحزمة الحمراء 🧧')));
+                    if (sent && mounted) messenger.showSnackBar(const SnackBar(content: Text('تم إرسال الحزمة الحمراء 🧧')));
                   },
                   icon: const Icon(Icons.card_giftcard, color: Color(0xFFC0392B)),
                 ),
