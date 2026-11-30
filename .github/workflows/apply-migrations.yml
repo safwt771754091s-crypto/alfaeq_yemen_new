@@ -57,15 +57,76 @@ jobs:
       - name: Install psql
         run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
 
+      - name: Resolve the connection string
+        env:
+          RAW: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RAW:-}" ]; then
+            echo "::error::SUPABASE_DB_URL is empty. Add the connection string under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          case "$RAW" in
+            postgresql://*|postgres://*)
+              echo "::add-mask::$RAW"
+              echo "DB_URL=$RAW" >> "$GITHUB_ENV"
+              echo "SUPABASE_DB_URL holds a full URI."
+              exit 0
+              ;;
+          esac
+
+          # A bare value is a project ref or the database password. A ref cannot
+          # become a connection string without the password, and pasting it here
+          # is the likeliest mistake, so name it instead of letting psql fail
+          # with a local-socket error that says nothing about the cause.
+          if printf '%s' "$RAW" | grep -qE '^[a-z]{20}$'; then
+            echo "::error::SUPABASE_DB_URL holds a project ref, not a connection string. Copy the URI from Supabase -> Project Settings -> Database -> Connection string -> URI."
+            exit 1
+          fi
+
+          ref=$(grep -rhoE 'https://[a-z]{20}\.supabase\.co' lib/ | head -1 | cut -d/ -f3 | cut -d. -f1)
+          if [ -z "$ref" ]; then
+            echo "::error::Could not read the Supabase project ref from lib/, so a bare password cannot be expanded. Paste the full postgresql:// URI instead."
+            exit 1
+          fi
+
+          # Percent-encode: a literal @, # or : in the password truncates the
+          # userinfo and turns into a login failure that looks like a bad secret.
+          enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RAW")
+          echo "SUPABASE_DB_URL holds a bare password; testing candidate hosts for ${ref}."
+
+          # The pooler host embeds a region that is not discoverable without a
+          # working connection, and db.<ref> is IPv6-only on newer projects, so
+          # try the direct host and the poolers seen for this project.
+          candidates="db.${ref}.supabase.co:5432
+          aws-0-ca-central-1.pooler.supabase.com:5432
+          aws-1-ca-central-1.pooler.supabase.com:5432
+          aws-0-ap-northeast-1.pooler.supabase.com:5432"
+
+          for host in $candidates; do
+            url="postgresql://postgres.${ref}:${enc}@${host}/postgres?connect_timeout=8"
+            echo "::add-mask::$url"
+            if psql "$url" -v ON_ERROR_STOP=1 -tAc "select 1" >/dev/null 2>/tmp/psql_err; then
+              echo "Connected through ${host}."
+              echo "DB_URL=$url" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "  ${host}: $(tr -d '\n' < /tmp/psql_err | cut -c1-160)"
+          done
+
+          echo "::error::No candidate host accepted the password. The value may be the wrong password, or the project may use a region not listed here - paste the full URI from the dashboard instead."
+          exit 1
+
       - name: Connectivity check
         env:
-          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DB_URL: ${{ env.DB_URL }}
         run: psql "$DB_URL" -v ON_ERROR_STOP=1 -c "select version();"
 
       - name: Apply migrations
         if: ${{ inputs.dry_run == false }}
         env:
-          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DB_URL: ${{ env.DB_URL }}
           FILES: ${{ inputs.files }}
         run: |
           set -e
