@@ -16,6 +16,34 @@ const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const MAIL_FROM = Deno.env.get("AUTH_EMAIL_FROM") ?? "onboarding@resend.dev";
 const DEFAULT_REDIRECT = "https://safwt771754091s-crypto.github.io/alfaeq_yemen_new/";
 
+// `redirectTo` decides where Supabase appends the recovery token, and this
+// endpoint is unauthenticated. An attacker could therefore mail themselves a
+// recovery link pointed at their own host and read the token out of the URL.
+// Only same-origin redirects are accepted; anything else silently falls back.
+const ALLOWED_REDIRECT_ORIGINS = (() => {
+  const extra = (Deno.env.get("AUTH_ALLOWED_REDIRECT_ORIGINS") ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const origins = new Set<string>(extra);
+  try {
+    origins.add(new URL(DEFAULT_REDIRECT).origin);
+  } catch { /* DEFAULT_REDIRECT is a constant; ignore */ }
+  return origins;
+})();
+
+function safeRedirect(candidate: unknown): string {
+  const value = String(candidate ?? "").trim();
+  if (!value) return DEFAULT_REDIRECT;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return DEFAULT_REDIRECT;
+    return ALLOWED_REDIRECT_ORIGINS.has(url.origin) ? url.toString() : DEFAULT_REDIRECT;
+  } catch {
+    return DEFAULT_REDIRECT;
+  }
+}
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -45,7 +73,7 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true });
   }
 
-  const redirectTo = String(body?.redirectTo ?? DEFAULT_REDIRECT).trim() || DEFAULT_REDIRECT;
+  const redirectTo = safeRedirect(body?.redirectTo);
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
