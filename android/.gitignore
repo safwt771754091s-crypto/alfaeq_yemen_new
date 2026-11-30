@@ -1,0 +1,13 @@
+# The Gradle wrapper and its jar ARE committed: android/ is the real project
+# source now, not something `flutter create` regenerates per build.
+/.gradle
+/captures/
+/local.properties
+GeneratedPluginRegistrant.java
+.cxx/
+
+# Remember to never publicly share your keystore.
+# See https://flutter.dev/to/reference-keystore
+key.properties
+**/*.keystore
+**/*.jks
