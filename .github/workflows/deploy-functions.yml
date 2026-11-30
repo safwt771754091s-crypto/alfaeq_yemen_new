@@ -1,25 +1,40 @@
 name: Deploy Edge Functions
 
-# Manual, opt-in deploy for Supabase Edge Functions.
+# Deploys Supabase Edge Functions, automatically on merge.
+#
+# Two triggers:
+#   - push to main touching supabase/functions/** -> deploys every function
+#     whose files changed in that push.
+#   - workflow_dispatch -> manual; `mode: all` deploys every function folder,
+#     `mode: functions` deploys the names in `functions`.
 #
 # Why this exists: the app calls `delete-account` from the account center, but
 # the function was never deployed to the project, so the button returns 404 and
-# the published privacy policy promises something the backend cannot do.
+# the published privacy policy promises something the backend cannot do. The
+# same drift broke `request-password-reset`, so deploying only by hand was the
+# root cause of fixes that shipped to main and never reached production.
 #
 # Requires a repo secret SUPABASE_ACCESS_TOKEN (a personal access token from
 # https://supabase.com/dashboard/account/tokens, format sbp_...). It is used
 # only to authenticate the CLI and is never printed.
-#
-# Defaults to deploying `delete-account` only. Pass a space-separated list to
-# deploy something else.
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/functions/**'
+      - '.github/workflows/deploy-functions.yml'
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'all = every function folder, functions = only the names below'
+        type: choice
+        options: [all, functions]
+        default: all
       functions:
-        description: 'Space-separated function names (folders under supabase/functions)'
-        required: true
-        default: 'delete-account'
+        description: 'Space-separated function names (used when mode=functions)'
+        required: false
+        default: ''
       verify:
         description: 'Probe the deployed function after deploy'
         type: boolean
@@ -40,6 +55,10 @@ jobs:
       SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The push trigger diffs against the commit before the batch, which
+          # needs history. The default fetch-depth of 1 makes that diff fail.
+          fetch-depth: 0
 
       - name: Guard — token present
         run: |
@@ -56,17 +75,44 @@ jobs:
             exit 1
           fi
 
-      - name: Guard — every requested function exists
+      - name: Select the functions to deploy
+        env:
+          MODE: ${{ inputs.mode }}
+          FUNCTIONS: ${{ inputs.functions }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          missing=0
-          for fn in ${{ inputs.functions }}; do
-            if [ ! -f "supabase/functions/$fn/index.ts" ]; then
-              echo "::error::supabase/functions/$fn/index.ts not found"
-              missing=1
+          if [ "$MODE" = "functions" ]; then
+            printf '%s\n' $FUNCTIONS > /tmp/deploy.txt
+          elif [ "$MODE" = "all" ]; then
+            find supabase/functions -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+              | grep -v '^_' | sort > /tmp/deploy.txt
+          else
+            # Push trigger: deploy only the functions touched by this push.
+            if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              base="$BEFORE"
+            else
+              base=$(git rev-list --max-parents=0 HEAD | head -1)
             fi
-          done
-          exit $missing
+            git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'supabase/functions/**' \
+              | awk -F/ '{print $3}' | sort -u | grep -v '^_' > /tmp/deploy.txt || true
+            echo "Functions changed between ${base:0:8} and HEAD."
+          fi
+
+          # A folder without index.ts is not a deployable function.
+          : > /tmp/deploy_final.txt
+          while read -r fn; do
+            [ -n "$fn" ] || continue
+            if [ -f "supabase/functions/$fn/index.ts" ]; then
+              echo "$fn" >> /tmp/deploy_final.txt
+            else
+              echo "Skipping $fn: no supabase/functions/$fn/index.ts"
+            fi
+          done < /tmp/deploy.txt
+
+          echo "--- deploying ---"
+          cat /tmp/deploy_final.txt
 
       - uses: supabase/setup-cli@v1
         with:
@@ -75,19 +121,29 @@ jobs:
       - name: Deploy
         run: |
           set -euo pipefail
-          for fn in ${{ inputs.functions }}; do
+          if [ ! -s /tmp/deploy_final.txt ]; then
+            echo "No functions to deploy."
+            exit 0
+          fi
+          while read -r fn; do
+            [ -n "$fn" ] || continue
             echo "Deploying $fn"
             # --yes: the CLI otherwise stops at an interactive confirmation
             # prompt. In CI stdout is not a terminal, so it aborts with
             # "Nothing was changed" and the deploy never happens.
             supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF" --yes
-          done
+          done < /tmp/deploy_final.txt
 
       - name: Verify deployment
-        if: ${{ inputs.verify }}
+        if: ${{ inputs.verify != false }}
         run: |
           set -euo pipefail
-          for fn in ${{ inputs.functions }}; do
+          if [ ! -s /tmp/deploy_final.txt ]; then
+            echo "Nothing deployed, nothing to verify."
+            exit 0
+          fi
+          while read -r fn; do
+            [ -n "$fn" ] || continue
             code=$(curl -s -o /tmp/resp.json -w '%{http_code}' \
               -X POST "https://$SUPABASE_PROJECT_REF.supabase.co/functions/v1/$fn" \
               -H "Content-Type: application/json" -d '{}')
@@ -102,4 +158,4 @@ jobs:
               echo "::error::$fn returned 404 after deploy"
               exit 1
             fi
-          done
+          done < /tmp/deploy_final.txt

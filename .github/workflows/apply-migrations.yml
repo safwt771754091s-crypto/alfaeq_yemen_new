@@ -1,21 +1,43 @@
 name: Apply Migrations
 
-# Manual, opt-in helper to apply additive SQL migrations to the live database.
+# Applies SQL migrations to the live database, automatically on merge.
 #
-# Requires a repo secret SUPABASE_DB_URL (the Postgres connection string from
-# Supabase -> Project Settings -> Database -> Connection string -> URI).
-# It is never printed. This workflow only runs when dispatched by hand.
+# Two triggers:
+#   - push to main touching supabase/migrations/** -> applies exactly the
+#     migrations added or changed by that push, in filename order.
+#   - workflow_dispatch -> manual; `mode: all` applies every unapplied
+#     migration, `mode: files` applies the paths in `files`.
 #
-# Defaults to the two additive feature migrations shipped on 2026-10-25.
-# Pass a space-separated `files` input to apply something else.
+# Why a ledger: the migrations are not all idempotent, so re-running the whole
+# directory would fail or duplicate. public.schema_migrations records each
+# filename with a checksum, so a migration runs at most once and a re-run is a
+# no-op. The ledger is created by this workflow, so it needs no bootstrap step.
+#
+# Requires a repo secret SUPABASE_DB_URL: either the full Postgres URI or just
+# the database password (the workflow builds the URI and probes known hosts).
+# It is never printed.
+#
+# The previous version was workflow_dispatch-only, so merging never reached
+# production and every fix looked broken after deploy. That is why this runs on
+# push.
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/migrations/**.sql'
+      - '.github/workflows/apply-migrations.yml'
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'all = every unapplied migration, files = only the paths below'
+        type: choice
+        options: [all, files]
+        default: all
       files:
-        description: 'Space-separated migration paths (relative to repo root)'
-        required: true
-        default: 'supabase/migrations/20261025010000_reels_v1.sql supabase/migrations/20261025020000_live_rooms_v1.sql'
+        description: 'Space-separated migration paths (used when mode=files)'
+        required: false
+        default: ''
       dry_run:
         description: 'Only check connectivity, do not apply'
         type: boolean
@@ -29,6 +51,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The push trigger diffs against the commit before the batch, which
+          # needs history. The default fetch-depth of 1 makes that diff fail.
+          fetch-depth: 0
 
       - name: Guard — secret present
         run: |
@@ -39,9 +65,23 @@ jobs:
 
       - name: Validate migration paths
         env:
+          MODE: ${{ inputs.mode }}
           FILES: ${{ inputs.files }}
         run: |
           set -e
+          if [ -z "${MODE:-}" ]; then
+            # Push trigger: no inputs exist, the file list is computed later.
+            echo "Push trigger: migrations will be selected from the ledger."
+            exit 0
+          fi
+          if [ "$MODE" = "all" ]; then
+            echo "Mode all: every unapplied migration will be selected."
+            exit 0
+          fi
+          if [ -z "$FILES" ]; then
+            echo "::error::mode=files needs the files input."
+            exit 1
+          fi
           for f in $FILES; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing file: $f"
@@ -127,26 +167,135 @@ jobs:
           DB_URL: ${{ env.DB_URL }}
         run: psql "$DB_URL" -v ON_ERROR_STOP=1 -c "select version();"
 
-      - name: Apply migrations
-        if: ${{ inputs.dry_run == false }}
+      - name: Ensure the migration ledger exists
+        if: ${{ inputs.dry_run != true }}
         env:
           DB_URL: ${{ env.DB_URL }}
-          FILES: ${{ inputs.files }}
         run: |
           set -e
-          for f in $FILES; do
+          psql "$DB_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          create table if not exists public.schema_migrations (
+            filename text primary key,
+            checksum text not null,
+            applied_at timestamptz not null default now(),
+            applied_by text not null default current_user
+          );
+          alter table public.schema_migrations enable row level security;
+          revoke all on public.schema_migrations from anon, authenticated;
+          comment on table public.schema_migrations is
+            'Ledger of applied SQL migrations; written only by the deploy workflow.';
+          SQL
+
+      - name: Select the migrations to apply
+        if: ${{ inputs.dry_run != true }}
+        env:
+          DB_URL: ${{ env.DB_URL }}
+          MODE: ${{ inputs.mode }}
+          FILES: ${{ inputs.files }}
+          # On a push, compare against the commit before the batch so a
+          # multi-commit push still selects every changed migration.
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "files" ]; then
+            printf '%s\n' $FILES > /tmp/selected.txt
+            echo "Selected from the files input:"
+            cat /tmp/selected.txt
+            exit 0
+          fi
+
+          if [ "$MODE" = "all" ]; then
+            ls supabase/migrations/*.sql | sort > /tmp/candidates.txt
+            echo "Candidates: every migration in the repo."
+          else
+            # Push trigger. A brand-new branch has no `before` commit.
+            if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              base="$BEFORE"
+            else
+              base=$(git rev-list --max-parents=0 HEAD | head -1)
+            fi
+            git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'supabase/migrations/*.sql' \
+              | sort > /tmp/candidates.txt
+            echo "Candidates: migrations changed between ${base:0:8} and HEAD."
+          fi
+
+          if [ ! -s /tmp/candidates.txt ]; then
+            echo "No migrations to apply."
+            : > /tmp/selected.txt
+            exit 0
+          fi
+
+          # Skip anything already recorded. The checksum is what makes a re-run
+          # safe: a file edited after being applied is reported instead of
+          # silently ignored, because a changed migration needs a human.
+          # -A with two columns separates them with |, so split on that.
+          psql "$DB_URL" -v ON_ERROR_STOP=1 -tA \
+            -c "select filename || '|' || checksum from public.schema_migrations" > /tmp/applied.txt
+
+          : > /tmp/selected.txt
+          while read -r f; do
+            [ -n "$f" ] || continue
+            sum=$(sha256sum "$f" | cut -d' ' -f1)
+            recorded=$(awk -F'|' -v k="$f" '$1==k {print $2}' /tmp/applied.txt)
+            if [ -z "$recorded" ]; then
+              echo "$f" >> /tmp/selected.txt
+            elif [ "$recorded" != "$sum" ]; then
+              echo "::warning::$f was applied before but has changed since (recorded ${recorded:0:12}, now ${sum:0:12}). Skipping; write a new migration instead of editing an applied one."
+            else
+              echo "Already applied: $f"
+            fi
+          done < /tmp/candidates.txt
+
+          echo "--- selected ---"
+          cat /tmp/selected.txt
+
+      - name: Apply migrations
+        if: ${{ inputs.dry_run != true }}
+        env:
+          DB_URL: ${{ env.DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ ! -s /tmp/selected.txt ]; then
+            echo "Nothing to apply."
+            exit 0
+          fi
+          while read -r f; do
+            [ -n "$f" ] || continue
+            sum=$(sha256sum "$f" | cut -d' ' -f1)
             echo "::group::Applying $f"
-            psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$f"
+            # One transaction per file: a failing migration leaves no partial
+            # schema behind, and the ledger row is written by the same
+            # transaction, so the two can never disagree.
+            #
+            # The file is fed on stdin after a generated header rather than with
+            # psql's \i, because \i does not expand :variables and a path is
+            # untrusted input.
+            {
+              echo "begin;"
+              cat "$f"
+              echo ";"
+              printf "insert into public.schema_migrations (filename, checksum)\nvalues (%s, %s)\non conflict (filename) do update\n  set checksum = excluded.checksum, applied_at = now();\n" \
+                "$(printf "'%s'" "${f//\'/\'\'}")" "$(printf "'%s'" "$sum")"
+              echo "commit;"
+            } | psql "$DB_URL" -v ON_ERROR_STOP=1
             echo "::endgroup::"
-          done
-          echo "All migrations applied."
+          done < /tmp/selected.txt
+          echo "All selected migrations applied."
 
       - name: Summary
         run: |
           {
             echo "### Apply Migrations"
             echo ""
-            echo "- Files: \`${{ inputs.files }}\`"
+            echo "- Trigger: \`${{ github.event_name }}\`"
+            echo "- Mode: \`${{ inputs.mode || 'push' }}\`"
             echo "- Dry run: \`${{ inputs.dry_run }}\`"
-            echo "- Status: done"
+            echo ""
+            if [ -s /tmp/selected.txt ]; then
+              echo "Applied:"
+              sed 's/^/- `/' /tmp/selected.txt | sed 's/$/`/'
+            else
+              echo "No migrations were applied."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
