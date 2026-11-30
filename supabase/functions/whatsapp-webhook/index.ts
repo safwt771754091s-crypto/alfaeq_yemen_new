@@ -135,7 +135,9 @@ async function authorize(
   }
   const provided = url.searchParams.get("secret") ?? req.headers.get("x-alfaeq-automation-secret") ?? "";
   if (config.fallbackSecret && provided && timingSafeEqual(provided, config.fallbackSecret)) return true;
-  if (!config.appSecret) return true;
+  // Fail closed. Accepting unsigned calls when appSecret is unset turned
+  // "not fully configured" into "accepts forged messages from anyone", and the
+  // messages it accepts write to the catalogue.
   return false;
 }
 

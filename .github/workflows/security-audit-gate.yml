@@ -111,6 +111,28 @@ jobs:
           sleep 2
           PGURL="postgresql://postgres@/postgres?host=/tmp&port=55432" python3 tools/check_password_reset_throttle.py
 
+      - name: Check webhook auth fails closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          # An unset app secret must reject, not accept. Before this gate the
+          # webhook treated "not configured" as "allow", so anyone could post
+          # forged messages that write to the catalogue.
+          if grep -qE 'if \(!config\.appSecret\)[[:space:]]*return true' supabase/functions/whatsapp-webhook/index.ts; then
+            echo "::error::whatsapp-webhook accepts unauthenticated messages when appSecret is unset."
+            exit 1
+          fi
+
+      - name: Exercise the webhook auth contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v deno >/dev/null; then
+            curl -fsSL https://deno.land/install.sh | sh -s -- -y >/dev/null
+            export PATH="$HOME/.deno/bin:$PATH"
+          fi
+          python3 tools/check_whatsapp_webhook_auth.py
+
       - name: Produce audit manifest
         shell: bash
         run: |
