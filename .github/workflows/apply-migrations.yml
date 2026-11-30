@@ -42,6 +42,10 @@ on:
         description: 'Only check connectivity, do not apply'
         type: boolean
         default: false
+      continue_on_error:
+        description: 'Keep going after a failing migration (use for the one-off backlog run)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -254,12 +258,14 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         env:
           DB_URL: ${{ env.DB_URL }}
+          CONTINUE: ${{ inputs.continue_on_error }}
         run: |
           set -euo pipefail
           if [ ! -s /tmp/selected.txt ]; then
             echo "Nothing to apply."
             exit 0
           fi
+          failed=0
           while read -r f; do
             [ -n "$f" ] || continue
             sum=$(sha256sum "$f" | cut -d' ' -f1)
@@ -271,17 +277,37 @@ jobs:
             # The file is fed on stdin after a generated header rather than with
             # psql's \i, because \i does not expand :variables and a path is
             # untrusted input.
-            {
+            if {
               echo "begin;"
               cat "$f"
               echo ";"
               printf "insert into public.schema_migrations (filename, checksum)\nvalues (%s, %s)\non conflict (filename) do update\n  set checksum = excluded.checksum, applied_at = now();\n" \
                 "$(printf "'%s'" "${f//\'/\'\'}")" "$(printf "'%s'" "$sum")"
               echo "commit;"
-            } | psql "$DB_URL" -v ON_ERROR_STOP=1
+            } | psql "$DB_URL" -v ON_ERROR_STOP=1; then
+              echo "Applied $f"
+            else
+              # A backlog of migrations written before this ledger existed can
+              # reference schema that later files create, so a one-off run needs
+              # to keep going. Anything applied stays applied; the rest is
+              # reported so it can be reordered into a new migration.
+              if [ "$CONTINUE" = "true" ]; then
+                echo "::warning::FAILED $f - continuing (continue_on_error is on)"
+                echo "$f" >> /tmp/failed.txt
+                failed=1
+              else
+                echo "::error::FAILED $f - stopping. Set continue_on_error to apply the rest of the backlog."
+                exit 1
+              fi
+            fi
             echo "::endgroup::"
           done < /tmp/selected.txt
-          echo "All selected migrations applied."
+
+          if [ -s /tmp/failed.txt ]; then
+            echo "::warning::These migrations did not apply and are still unrecorded:"
+            cat /tmp/failed.txt
+          fi
+          echo "Selected migrations processed."
 
       - name: Summary
         run: |

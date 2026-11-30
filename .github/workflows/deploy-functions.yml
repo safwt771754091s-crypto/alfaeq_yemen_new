@@ -134,8 +134,12 @@ jobs:
             supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF" --yes
           done < /tmp/deploy_final.txt
 
+      # Default to verifying. `inputs.verify != false` looked right but skips on
+      # a push trigger, where inputs.verify is null and null != false is false -
+      # so every automatic deploy went unverified, which is the one case that
+      # matters. Only an explicit `verify: false` should skip.
       - name: Verify deployment
-        if: ${{ inputs.verify != false }}
+        if: ${{ github.event_name == 'push' || inputs.verify == true }}
         run: |
           set -euo pipefail
           if [ ! -s /tmp/deploy_final.txt ]; then
