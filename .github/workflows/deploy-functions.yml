@@ -77,7 +77,10 @@ jobs:
           set -euo pipefail
           for fn in ${{ inputs.functions }}; do
             echo "Deploying $fn"
-            supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF"
+            # --yes: the CLI otherwise stops at an interactive confirmation
+            # prompt. In CI stdout is not a terminal, so it aborts with
+            # "Nothing was changed" and the deploy never happens.
+            supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF" --yes
           done
 
       - name: Verify deployment
