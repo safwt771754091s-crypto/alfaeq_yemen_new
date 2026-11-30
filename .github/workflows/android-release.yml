@@ -26,23 +26,17 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Create Android platform
+      # android/ is committed to the repository. Regenerating it here would
+      # silently discard any hand edit (permissions, gradle config, manifest,
+      # icons) on every build, which is why the project previously could not be
+      # modified after release. Guard instead: fail loudly if it goes missing.
+      - name: Verify committed Android platform
         run: |
-          flutter create . --platforms android --org com.alfaeq
-          pip install --quiet Pillow
-          python3 tools/configure_android_manifest.py
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('android/app/build.gradle.kts')
-          gradle = path.read_text()
-          default = 'targetSdk = flutter.targetSdkVersion'
-          if default in gradle:
-              gradle = gradle.replace(default, 'targetSdk = 36', 1)
-          elif 'targetSdk = 36' not in gradle:
-              raise SystemExit('Could not enforce Google Play target API 36 in generated Gradle config')
-          path.write_text(gradle)
-          print('Android targetSdkVersion pinned to API 36')
-          PY
+          if [ ! -f android/app/build.gradle.kts ]; then
+            echo "::error::android/ is missing from the repository. Restore it; do not regenerate it in CI."
+            exit 1
+          fi
+          echo "Using committed android/ platform"
 
       - name: Configure release signing
         env:

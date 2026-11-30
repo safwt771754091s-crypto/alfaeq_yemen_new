@@ -16,12 +16,12 @@ jobs:
           cache: true
       - name: Verify source
         run: echo "FRESH BUILD SOURCE=$(git rev-parse HEAD)"
-      - name: Create Android platform
+      # android/ is committed; regenerating it would erase hand edits.
+      - name: Verify committed Android platform
         run: |
-          flutter create . --platforms android --org com.alfaeq
-          pip install --quiet Pillow
-          python3 tools/configure_android_manifest.py
+          test -f android/app/build.gradle.kts || { echo "::error::android/ missing from repo"; exit 1; }
           grep -q 'android.permission.ACCESS_FINE_LOCATION' android/app/src/main/AndroidManifest.xml
+          grep -q 'targetSdk = 36' android/app/build.gradle.kts
       - name: Dependencies
         run: flutter pub get
       - name: Security architecture tests
