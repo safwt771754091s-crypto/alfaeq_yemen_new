@@ -1518,12 +1518,13 @@ class _WalletCenterPageState extends State<WalletCenterPage> {
                 if (walletMissing)
                   FilledButton.icon(
                     onPressed: () async {
+                      final messenger = ScaffoldMessenger.of(context);
                       try {
                         await const WalletService().ensureMyWallet();
                         if (mounted) setState(() {});
                       } catch (e) {
                         if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          messenger.showSnackBar(
                             SnackBar(content: Text('تعذر إنشاء المحفظة: $e')),
                           );
                         }
