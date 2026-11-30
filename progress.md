@@ -872,3 +872,19 @@ returns `404 PGRST202` live, so the function is absent. Deploying the Edge Funct
 the migration would be safe by construction (a missing RPC fails closed to `{ok:true}` with
 no mail), but the throttle only takes effect once both are in place. Order: apply the
 migration, then deploy `request-password-reset`.
+
+### Verified this sweep — email confirmation is off
+
+Proved it behaviourally instead of reading the dashboard: signing up with
+`probe-<ts>@example.com` (a domain that cannot receive mail) returned **200 with an
+`access_token` immediately**, and `email_confirmed_at` was already set. So
+`mailer_autoconfirm: true` and signup is open.
+
+`/auth/v1/settings` also shows every OAuth provider disabled, including `google: false`,
+so the pre-registration hijack via social login is not reachable today. If Google is
+turned on later *while* confirmation stays off, an account created with an unverified
+address becomes claimable — those two settings must not be changed independently.
+
+Cleanup: the probe account was deleted through `delete-account`
+(`{"ok":true,"deleted":true}`) and its old password now returns
+`invalid_credentials`. No probe accounts remain.
