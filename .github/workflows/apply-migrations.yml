@@ -96,13 +96,13 @@ jobs:
           enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RAW")
           echo "SUPABASE_DB_URL holds a bare password; testing candidate hosts for ${ref}."
 
-          # The pooler host embeds a region that is not discoverable without a
-          # working connection, and db.<ref> is IPv6-only on newer projects, so
-          # try the direct host and the poolers seen for this project.
-          candidates="db.${ref}.supabase.co:5432
-          aws-0-ca-central-1.pooler.supabase.com:5432
-          aws-1-ca-central-1.pooler.supabase.com:5432
-          aws-0-ap-northeast-1.pooler.supabase.com:5432"
+          # The pooler host embeds the region, which is not discoverable without
+          # a working connection. This project runs in ap-northeast-1 (Tokyo),
+          # so try that first; db.<ref> is IPv6-only on current projects and a
+          # GitHub runner has no IPv6 route, so the pooler is the only option.
+          candidates="aws-0-ap-northeast-1.pooler.supabase.com:5432
+          aws-1-ap-northeast-1.pooler.supabase.com:5432
+          db.${ref}.supabase.co:5432"
 
           for host in $candidates; do
             url="postgresql://postgres.${ref}:${enc}@${host}/postgres?connect_timeout=8"
