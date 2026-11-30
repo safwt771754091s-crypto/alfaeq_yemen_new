@@ -792,3 +792,83 @@ address exists.
 
 Conclusion: no unauthenticated data exposure found in this sweep. The one real defect
 was the undeployed delete-account, now fixed.
+
+## 2026-12-01 — authenticated surface sweep, and a real fix: recovery-mail flood
+
+Continued the audit on the surface the previous sweep could not reach: a signed-in user,
+not just an anonymous one. Created throwaway accounts through the public signup, then
+attacked the API with their tokens. All of them were deleted at the end through the
+`delete-account` function, which also became an end-to-end test of that function
+(`{ok:true,deleted:true}`, then login with the old password returns
+`invalid_credentials`).
+
+### Held up under a real session
+
+- **Self privilege escalation:** `PATCH /users` with `{"role":"owner","owner":true}`
+  returns 200 but the row is unchanged (`role: customer`, `owner: false`). A trigger, not
+  a grant, is what holds the line here, so the 200 is not a lie about the write.
+- **Wallet forgery:** inserting a wallet row with `available_balance: 999999` is refused
+  with `42501`. `ensure_my_wallet` creates the row server-side at `0.00`, so the balance
+  is never client-chosen.
+- **Cross-user reads:** `users` returns 1 row (own), `orders`/`wallet_transactions`/
+  `device_tokens`/`merchant_invites` all return `*/0`.
+- **Store hijack:** inserting a store with another owner id is refused `42501`.
+- **Admin functions:** `admin-users`, `developer-control`, `create-merchant-invite` all
+  403 for a normal user. `list_couriers` raises `staff_required`;
+  `driver_application_decide` raises `not_authorized` even with a valid uuid.
+- **Published bundle:** `main.dart.js` contains zero occurrences of `service_role`, no
+  `sb_secret_`, no service JWT. The client key in the bundle is the publishable one.
+
+### Fixed — unauthenticated recovery-mail flood
+
+`request-password-reset` is public by necessity and always answers `{ok:true}`, so
+nothing in its response limited it. Twelve rapid calls all returned 200 and no throttle
+existed in the function or the database. Every call that reaches the mail path mints a
+recovery link and sends an email, so an attacker could flood any inbox and drain the
+Resend quota until legitimate resets stop working.
+
+Added `claim_password_reset` (migration `20261201030000`) and called it before
+`generateLink`. Keyed on the address rather than the caller: the caller is anonymous and
+an IP rotates for free, while the address being bombed is fixed. Five mails per address
+per day with a five-minute gap.
+
+Evidence, not assertion:
+
+- Ran against real PostgreSQL 17: first send allowed, immediate repeat refused, case and
+  whitespace collapse to one key, blank and null refused, exactly 5 allowed then the 6th
+  refused, and allowed again once the window rolls past 24h.
+- Concurrency: 20 simultaneous claims for one fresh address gave `19 f / 1 t`. The single
+  statement with a conditional `ON CONFLICT ... WHERE` is what makes that hold.
+- Privileges: `set role anon` and `set role authenticated` both get
+  `permission denied for function claim_password_reset`; only `service_role` may call it,
+  so a signed-in user cannot suppress someone else's reset.
+- End-to-end on Deno against a stub Supabase: allowed path calls throttle then
+  `generate_link`; denied path calls throttle only, never mints a link, never sends, and
+  still answers `{ok:true}`. A throttle failure also fails closed to `{ok:true}` with no
+  mail.
+- `tools/check_password_reset_throttle.py` asserts all of the above and was proven to fail
+  when the guard was deliberately weakened (`2 FAILURES`), then pass again once restored.
+  Wired into `static-security`, so removing the guard breaks CI.
+
+### Still not fixed — needs a decision from the owner
+
+- **Email confirmation is off** (`mailer_autoconfirm: true`) and signup is open. Anyone
+  can register with an address they do not own, and with the recovery flow that is a
+  plausible path into an account someone else later registers. Turning it on is a
+  dashboard toggle, but it also needs a working mail sender or every new signup is
+  stranded. That trade-off is the owner's call, not a code fix.
+- **No SMTP configured.** Recovery mail depends entirely on `RESEND_API_KEY` inside the
+  function. If that secret is absent the endpoint answers `{ok:true}` and sends nothing,
+  which is correct security behaviour but silently useless to a real user.
+- **`delete-account` leaves the profile behind?** Not verified on live data. The migration
+  adds an `auth.users` delete trigger to cascade the profile, but the live database was
+  not checked for that trigger. My probe account could not confirm it because it never
+  had a profile row. Worth a dashboard check.
+
+### Deployment status — NOT live yet
+
+The migration is committed but **not applied to production**: `POST /rpc/claim_password_reset`
+returns `404 PGRST202` live, so the function is absent. Deploying the Edge Function before
+the migration would be safe by construction (a missing RPC fails closed to `{ok:true}` with
+no mail), but the throttle only takes effect once both are in place. Order: apply the
+migration, then deploy `request-password-reset`.

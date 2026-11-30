@@ -80,6 +80,37 @@ jobs:
             fi
           done
 
+      - name: Check recovery mail is throttled
+        shell: bash
+        run: |
+          set -euo pipefail
+          # request-password-reset is unauthenticated and always answers ok, so
+          # nothing in the response limits it. Every function that mints a
+          # recovery link must first claim a per-address send slot; without one
+          # it is a free way to flood an inbox and drain the mail quota.
+          for f in supabase/functions/*/index.ts; do
+            [ -f "$f" ] || continue
+            if grep -qE 'generateLink' "$f"; then
+              if ! grep -qE 'claim_password_reset' "$f"; then
+                echo "::error file=$f::generateLink without a per-address throttle."
+                exit 1
+              fi
+            fi
+          done
+
+      - name: Exercise the throttle against real PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql
+          PGBIN="$(ls -d /usr/lib/postgresql/*/bin | head -1)"
+          sudo mkdir -p /tmp/pgci && sudo chown postgres:postgres /tmp/pgci
+          sudo -u postgres "$PGBIN/initdb" -D /tmp/pgci -A trust >/dev/null
+          sudo -u postgres "$PGBIN/pg_ctl" -D /tmp/pgci -o "-p 55432 -k /tmp" -l /tmp/pgci.log start
+          sleep 2
+          PGURL="postgresql://postgres@/postgres?host=/tmp&port=55432" python3 tools/check_password_reset_throttle.py
+
       - name: Produce audit manifest
         shell: bash
         run: |

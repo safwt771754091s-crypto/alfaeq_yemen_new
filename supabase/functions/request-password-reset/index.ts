@@ -78,6 +78,19 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
+  // Cap mail per address before minting a link. Without this the endpoint is a
+  // free way to flood an inbox and drain the mail quota. A refusal answers
+  // exactly like a send, so the cap reveals nothing about the account.
+  const { data: allowed, error: throttleError } = await admin.rpc(
+    "claim_password_reset",
+    { p_email: email },
+  );
+  if (throttleError) {
+    console.error("throttle_failed", throttleError.message);
+    return json({ ok: true });
+  }
+  if (allowed !== true) return json({ ok: true });
+
   try {
     const { data, error } = await admin.auth.admin.generateLink({
       type: "recovery",
