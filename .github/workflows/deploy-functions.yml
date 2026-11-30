@@ -33,7 +33,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+      # The project ref is not a credential: it is already public in the
+      # shipped client (lib/services/supabase_service.dart) and in every
+      # deployed URL. Defaulting it here removes a setup step that silently
+      # blocked deploys, and vars.SUPABASE_PROJECT_REF still overrides it.
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
     steps:
       - uses: actions/checkout@v7
 
