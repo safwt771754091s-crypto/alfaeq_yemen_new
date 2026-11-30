@@ -1246,7 +1246,56 @@ which is how orphaned (deleted-row) media leaks were confirmed.
   1356 of 2341 product images are external hosts whose headers are not ours. Backfill needs
   re-upload with `x-upsert` + `max-age` (`tools/fix_storage_cache_control.py`, workflow
   `fix-storage-cache.yml`, dry-run default). URLs unchanged.
+- **Investor deck (2026-11-29, PR #241, merge `66160448`)**: `docs/marketing/`
+  has a 10-page Arabic RTL A4 PDF + `build_deck.py` / `build_mockups.py`.
+  Verified counts live: **3,892 products, 74 screens (`lib/screens/*.dart`),
+  34 services (`lib/services/*.dart`)**. Deck deliberately carries NO GMV/revenue/
+  growth projections; page 7 states traction is early.
+- **Arabic PDF pipeline in this sandbox**: `sudo apt-get install fonts-noto-core
+  chromium poppler-utils tesseract-ocr tesseract-ocr-ara` + `pip install pillow`.
+  `fonts-noto-naskh-arabic` does NOT exist; `fonts-noto-core` provides Noto Naskh/
+  Kufi/Sans Arabic. Render with `chromium --headless --no-pdf-header-footer
+  --print-to-pdf`. **`pdftotext` reorders bidi and makes correct pages look
+  corrupted — always verify with `pdftoppm` + `tesseract -l ara`, and measure the
+  content bbox with PIL for overflow.** Gotcha: `(RTL)` inside Arabic prose
+  renders as `)RTL(`; write it out in words. Arabic-Indic digits (٣٨٩٢) are not
+  OCR-readable but extract fine from the text layer.
+- **App screenshots**: the deployed app is login-gated (`AuthGate` → `LoginPage`,
+  no guest path), so authenticated screens cannot be captured. Mockups are
+  rendered from real tokens (`#0B6E4F` seed, `#F7F9F8` scaffold, Noto Sans Arabic)
+  + live `products` rows. Note many catalogue rows have junk prices (`0.01`);
+  filter `price=gte.5` for realistic demo data.
 - **Live-bundle verification gotcha**: grepping the deployed `main.dart.js` for `cacheWidth:480`
   finds nothing — the minifier rewrites the named arg, and the only `cacheWidth` hits are Dart
   SDK type signatures. Prove a deploy with the Actions run at the merge SHA plus a changed
   bundle size, not with a symbol grep.
+
+## Play readiness + security audit (2026-11-30, PRs #243-245)
+
+- **`android/` is NOT in the repo.** `flutter create . --platforms android --org com.alfaeq`
+  regenerates it in CI, then `tools/configure_android_manifest.py` pins the label
+  (الفائق يمن), the 6 permissions, and adaptive icons, and `configure_android_signing.py`
+  injects release signing. targetSdk is force-pinned to 36 by an inline Python step.
+  Never assume a local `flutter build apk` works — run the workflow.
+- **Signing fails closed**: `REQUIRE_ANDROID_RELEASE_SIGNING=true` + missing keystore =
+  SystemExit. `android-release.yml` runs on every push to main and the last runs are green,
+  so `ANDROID_KEYSTORE_BASE64`/`_ALIAS`/`_PASSWORD` secrets exist.
+- **Privilege escalation is genuinely blocked.** Verified with a live throwaway account:
+  PATCH `/rest/v1/users` with owner/admin/role/access_level returns 200 but
+  `private.protect_user_privileges()` reverts every field. It reads
+  `auth.jwt()->'app_metadata'`, which users cannot write — so metadata spoofing fails too.
+- **Store pages live under `/store/`, not the root.** `privacy.html` at the site root is
+  404; the real URLs are `.../store/privacy.html` and `.../store/delete-account.html`
+  (built by flutter_build.yml's "Publish store pages" step).
+- **`delete-account` edge function is NOT deployed** (404 `NOT_FOUND`) while
+  `auth_service.dart:269` calls it and the privacy policy promises it. Blocked: the ambient
+  `SUPABASE_ACCESS_TOKEN` is rejected (`InvalidAccessTokenError`, needs `sbp_...`) and there
+  is no service-role key. Fix = `supabase functions deploy delete-account` by an
+  authenticated session.
+- **`push-dispatch` bypasses its HMAC when `PUSH_DISPATCH_SECRET` is empty** — returns
+  `{"ok":true,"skipped":"push_not_configured"}` to unauthenticated callers. Harmless now
+  (FCM also unconfigured) but must be set before enabling push.
+- Probing tip: `Prefer: count=exact` + `Range: 0-0` on PostgREST reads shows whether RLS or
+  an empty table is hiding rows; 42501 means the grant is missing (table fully closed).
+- Bash gotcha that bit twice: backticks inside `python3 -c "..."` PR bodies get executed by
+  the shell. Write bodies to a file with the file editor, then `-d @file`.
