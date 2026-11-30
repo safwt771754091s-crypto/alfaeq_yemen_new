@@ -59,10 +59,14 @@ jobs:
 
       - name: Resolve the connection string
         env:
-          RAW: ${{ secrets.SUPABASE_DB_URL }}
+          RAW_SECRET: ${{ secrets.SUPABASE_DB_URL }}
         run: |
           set -euo pipefail
-          if [ -z "${RAW:-}" ]; then
+          # A paste from a chat window or a password manager often carries a
+          # trailing newline or space. Percent-encoding that turns it into
+          # %0A / %20 and the server reports a wrong password, so strip first.
+          RAW=$(printf '%s' "${RAW_SECRET:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [ -z "$RAW" ]; then
             echo "::error::SUPABASE_DB_URL is empty. Add the connection string under Settings -> Secrets and variables -> Actions."
             exit 1
           fi
