@@ -133,6 +133,12 @@ jobs:
           fi
           python3 tools/check_whatsapp_webhook_auth.py
 
+      - name: Check account deletion removes the profile itself
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_delete_account.py
+
       - name: Produce audit manifest
         shell: bash
         run: |
