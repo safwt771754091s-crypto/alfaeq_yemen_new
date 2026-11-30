@@ -618,3 +618,66 @@ OCR'd with `tesseract -l ara` to prove glyphs render (no tofu); content bbox mea
 10 pages (81 pt margins, no overflow, no footer collision); 3 phone images confirmed embedded
 via `pdfimages -list`. Two defects found and fixed during review: `(RTL)` parenthesised text
 inverted in bidi, and screen/service counts initially cited as 70/35 instead of 74/34.
+## 2026-11-30 — Play readiness + security audit (PRs #243, #244)
+
+Owner asked for three things only: Play readiness, vulnerabilities, and whether owner
+controls work after release. Scope held to those three.
+
+### Verified working (evidence, not assumption)
+
+- **Privilege escalation is blocked.** Created a throwaway account and PATCHed `users`
+  with `{owner:true, admin:true, role:'owner', access_level:100}`. Server returned 200
+  but every privileged field came back unchanged —
+  `private.protect_user_privileges()` reverts them for non-staff callers. Metadata
+  spoofing is also ineffective because the guard keys off `auth.jwt()->'app_metadata'`,
+  which users cannot write.
+- **No cross-user reads.** Anon/authenticated requests to `users`, `wallets`,
+  `wallet_transactions`, `wallet_ledger`, `orders`, `payments`, `invoices`,
+  `settlements`, `drivers`, `audit_logs`, `settings`, `whatsapp_connections`,
+  `merchant_invites` all returned 0 rows. `notification_webhook_secrets` returned 42501
+  (privilege denied) — correct.
+- **JWT-less functions authenticate themselves.** `automation-worker`,
+  `ai-event-worker`, `sheets-catalog-sync` check a shared secret; `payment-gateway`
+  verifies a bearer token plus Stripe HMAC; `push-dispatch` verifies an HMAC signature;
+  `ai-gateway` calls `auth.getUser(token)`. All probed: 401/400 as expected.
+- **Staff gates hold.** `admin-users` and `create-merchant-invite` returned 403 for a
+  normal customer token; `developer-control` returned 403.
+- **Release signing is enforced.** `tools/configure_android_signing.py` fails the build
+  when `REQUIRE_ANDROID_RELEASE_SIGNING=true` and the keystore is missing. The three most
+  recent `android-release` runs are all `success`, so the keystore secrets exist.
+- **No tracking SDKs.** 14 runtime packages, none ad/analytics, so the Play data-safety
+  form has no third-party advertising disclosure to make.
+
+### Defects found and fixed
+
+1. **Privacy policy omitted camera and notifications** (PR #244). The manifest declares
+   `CAMERA` and `POST_NOTIFICATIONS`, but the published policy named neither — a Play
+   review rejection. Added both, with how to revoke. Verified live at
+   `/store/privacy.html`.
+2. **Investor deck cover said "confidential" while the repo is public** (PR #243).
+   Cover now reads "investor copy · 2026". Verified by OCR and text extraction.
+
+### Defect found, NOT fixed — blocked
+
+**`delete-account` is not deployed.** `POST /functions/v1/delete-account` returns
+`404 {"code":"NOT_FOUND"}`. The app calls it from `lib/services/auth_service.dart:269`
+via `account_center_page.dart:310`, and the privacy policy promises in-app deletion. Two
+consequences: the in-app button fails, and the policy makes a promise the backend cannot
+keep. The code itself is correct — it resolves the caller from the token, never a
+client-supplied id.
+
+Blocked because the ambient `SUPABASE_ACCESS_TOKEN` is rejected
+(`InvalidAccessTokenError: Must be like sbp_0102...1920`) and no service-role key is
+available to the agent. Needs `supabase functions deploy delete-account` from an
+authenticated session.
+
+Also unverified for the same reason: `push-dispatch` returns
+`{"ok":true,"skipped":"push_not_configured"}` for unauthenticated calls because the
+secret check is bypassed when `PUSH_DISPATCH_SECRET` is empty. Harmless today (FCM is
+also unconfigured), but it becomes an unauthenticated fan-out endpoint the moment FCM is
+enabled without the secret. Confirm the secret is set before enabling push.
+
+### Not done
+
+The throwaway probe account could not be self-deleted because that is the broken function
+above. Remove the `qa-probe-*@example.com` account from the Supabase dashboard.
