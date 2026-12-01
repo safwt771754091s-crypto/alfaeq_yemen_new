@@ -1337,3 +1337,34 @@ PR #249 (`69857c38`): open redirect in `request-password-reset`.
 ### Verification pattern that worked
 Prove a new CI gate actually fires: temporarily break the fix, run the gate snippet,
 confirm exit 1, restore. A gate never seen failing is decoration.
+
+## CI/CD is now AUTOMATIC (2026-12-01, PRs #260 #261 #262)
+- `apply-migrations.yml` and `deploy-functions.yml` now run on **push to main**,
+  not just workflow_dispatch. This was the root cause of "fixed but still broken":
+  merging never reached production. Dispatched runs still work (mode all/files).
+- Migrations select via a `public.schema_migrations` ledger (filename PK + sha256
+  checksum), created by the workflow itself. Never applied -> apply; matching
+  checksum -> skip; differing checksum -> ::warning:: + skip (an edited applied
+  migration needs a human). Each file runs in ONE transaction with its ledger
+  insert, so schema and ledger cannot disagree.
+- **`psql -tAc "select a, b"` separates columns with `|`, not a space.** My first
+  version parsed with awk on whitespace, matched nothing, and would have re-applied
+  all 130 migrations. Fixed by `select filename || '|' || checksum` + `awk -F'|'`.
+- **`if: inputs.verify != false` SKIPS on a push trigger**: inputs.* is null there
+  and `null != false` is false. Use
+  `github.event_name == 'push' || inputs.verify == true`.
+- `actions/checkout` default fetch-depth 1 breaks `git diff $BEFORE HEAD`; both
+  workflows now use `fetch-depth: 0`.
+- `mode: all` on the 130 pre-ledger migrations can fail on ordering (files reference
+  schema a later file creates). `continue_on_error` keeps going and warns.
+- PROVEN end-to-end: merged `20261201040000_deploy_autoverify.sql` (PR #262), no
+  manual dispatch, and the run applied it on its own. Verified from outside by
+  hitting the REST API with the publishable key: 401 `42501 permission denied`
+  (NOT "relation does not exist") => table exists and is correctly locked to anon.
+  That error is the positive signal for "created + RLS on + revoked".
+- Publishable key lives in `lib/services/supabase_service.dart` as
+  `sb_publishable_...`; it is public by design (ships in the client).
+- Migrations are NOT all idempotent: `20260927010100_harden_service_only_tables.sql`
+  and `20260929203000_harden_support_chat_rpc_authorization.sql` create policies
+  without `if not exists`. Never blanket-replay the directory.
+
