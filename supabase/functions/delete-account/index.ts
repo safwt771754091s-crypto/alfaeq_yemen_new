@@ -112,3 +112,4 @@ Deno.serve(async (req: Request) => {
 
   return json({ ok: true, deleted: true, profile_removed: true });
 });
+// deploy canary: proves the push trigger deploys functions
