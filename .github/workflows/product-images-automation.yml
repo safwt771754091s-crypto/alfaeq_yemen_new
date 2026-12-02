@@ -54,6 +54,19 @@ jobs:
             echo "::error::Add repository secret SUPABASE_SERVICE_ROLE_KEY (Supabase -> Project Settings -> API)."
             exit 1
           fi
+          # A key that is neither a JWT nor sb_secret_ is not a key. This secret
+          # was the 20-char project ref, which looks plausible in the settings UI.
+          case "$SERVICE_KEY" in
+            eyJ*|sb_secret_*) ;;
+            *)
+              echo "::error::SUPABASE_SERVICE_ROLE_KEY does not look like a service_role key (expected eyJ... or sb_secret_...)."
+              exit 1
+              ;;
+          esac
+          if [ "${#SERVICE_KEY}" -lt 40 ]; then
+            echo "::error::SUPABASE_SERVICE_ROLE_KEY is ${#SERVICE_KEY} characters. A real key is far longer; this is probably the project ref."
+            exit 1
+          fi
 
       - name: Verify service-role key can write to Storage
         env:
