@@ -267,12 +267,12 @@ def extension_for(content_type, image_url):
 def service_headers(service_key, extra=None):
     """Headers for privileged calls.
 
-    Legacy keys are JWTs and go in both `apikey` and `Authorization: Bearer`.
-    The newer `sb_secret_...` keys must NOT be sent as a Bearer JWT.
+    The REST gateway authenticates the Bearer token, so every key goes in both
+    headers. Legacy keys are Compact JWS; `sb_secret_...` keys are opaque and are
+    never parsed as a JWT, but are still sent as a Bearer.
     """
-    headers = {"apikey": service_key}
-    if str(service_key).startswith("eyJ"):
-        headers["Authorization"] = f"Bearer {service_key}"
+    key = str(service_key or "").strip()
+    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     headers.update(extra or {})
     return headers
 
