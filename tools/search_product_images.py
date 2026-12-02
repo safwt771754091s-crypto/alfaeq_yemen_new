@@ -240,11 +240,78 @@ def extension_for(content_type, image_url):
 
 
 def service_headers(service_key, extra=None):
-    headers = {"apikey": service_key}
-    if str(service_key).startswith("eyJ"):
-        headers["Authorization"] = f"Bearer {service_key}"
+    """Headers for privileged calls.
+
+    Supabase's REST gateway rejects a request that carries only `apikey`
+    ("Invalid API key") because it authenticates the Bearer token, so every key
+    is sent both ways. Legacy JWT keys are Compact JWS and work as a Bearer; the
+    newer `sb_secret_...` keys are opaque and must not be parsed as a JWT, but
+    sending one as a Bearer is what the gateway expects.
+    """
+    key = str(service_key or "").strip()
+    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     headers.update(extra or {})
     return headers
+
+
+def check_key(base, service_key):
+    """Prove the key can read and write before a sweep spends 45 minutes.
+
+    Reading is checked too: an invalid key fails `select` with 401, while a
+    key that is merely not privileged still reads and fails only on write.
+    """
+    problems = []
+    key = str(service_key or "").strip()
+    if not key:
+        problems.append("is empty")
+    elif key.startswith(("eyJ", "sb_secret_")):
+        pass
+    elif key.startswith("sb_publishable_"):
+        problems.append(
+            "is the publishable key, which cannot write. Use the service_role "
+            "key (or a secret key) from Project Settings -> API keys."
+        )
+    else:
+        # The secret has been the 20-char project ref. Naming it here turns a
+        # silent 401 mid-sweep into one clear line.
+        problems.append(
+            f"is not a key: it is {len(key)} characters and starts with "
+            f"{key[:4]!r}, not eyJ or sb_secret_. This is likely the project ref."
+        )
+
+    if problems:
+        for problem in problems:
+            print(f"::error::SUPABASE_SERVICE_ROLE_KEY {problem}")
+        return False
+
+    try:
+        request(f"{base}/rest/v1/products?select=id&limit=1",
+                service_headers(service_key), timeout=30).read()
+        print("rest-read: ok")
+    except urllib.error.HTTPError as error:
+        body = error.read()[:200].decode("utf-8", "replace")
+        print(f"rest-read: http {error.code}: {body}")
+        if error.code in (401, 403):
+            problems.append(
+                f"cannot read products (http {error.code}): it is not a valid "
+                "service_role key for this project"
+            )
+    except (urllib.error.URLError, OSError) as error:
+        print(f"rest-read: network: {error!r}")
+        problems.append("cannot reach the project")
+
+    storage = probe_storage_write(base, service_key)
+    print("storage-write:", storage)
+    if not storage.startswith("ok"):
+        problems.append(f"cannot write to Storage ({storage})")
+
+    if problems:
+        for problem in problems:
+            print(f"::error::SUPABASE_SERVICE_ROLE_KEY {problem}")
+        print("::error::Set the real key: Supabase -> Project Settings -> API keys "
+              "-> service_role (or a secret key), then re-run.")
+        return False
+    return True
 
 
 def upload_object(base, service_key, path, data, content_type):
@@ -341,8 +408,7 @@ def main():
     args = parser.parse_args()
 
     if args.check_key:
-        print("storage-write:", probe_storage_write(args.url, args.service_key))
-        return
+        return 0 if check_key(args.url, args.service_key) else 1
 
     if not args.dry_run and not args.service_key:
         sys.exit("SUPABASE_SERVICE_ROLE_KEY is required to apply (or pass --dry-run)")
@@ -447,4 +513,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
