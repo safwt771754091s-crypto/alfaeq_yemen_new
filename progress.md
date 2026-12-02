@@ -1127,3 +1127,46 @@ CI green before merge.
 Replace the secret with the **`service_role`** value. In the Supabase dashboard the
 `service_role` key is the one labelled `secret`; `anon` / `publishable` are the public ones.
 Until then every image job fails in seconds with a message that names the role.
+
+## Android release went red on every push — 2026-10-03
+
+Independent of the key work: `Alfaeq Yemen Android Release` failed on every push to main,
+and not in the build.
+
+```
+Found release الفائق يمن — الإصدار 1.0.25 (with id=461841096)
+♻️ Deleting previously uploaded asset app-release.apk...
+♻️ Deleting previously uploaded asset app-release.aab...
+##[error]Validation Failed: Cannot delete asset from an immutable release
+```
+
+`pubspec.yaml` is `1.0.25+25`, so every run resolves the same tag `v1.0.25`, and
+`overwrite_files: true` deletes the existing assets before uploading. That release is now
+**immutable**, and GitHub rejects asset deletion from an immutable release.
+
+### Fix (PR #272, merged)
+
+A `gh release view` guard skips publishing when the tag already exists:
+
+```yaml
+- name: Check for an existing release
+  id: existing
+  run: gh release view "v${{ steps.version.outputs.version }}" && found=true || found=false
+- name: Publish GitHub release
+  if: ... && steps.existing.outputs.found == 'false'
+```
+
+A published version is never rewritten. Shipping a new build means bumping `pubspec.yaml`,
+which the tag already derives from.
+
+### Evidence
+
+The merge itself pushed to main and re-ran the job (run `46985309553`):
+
+```
+conclusion: success
+skipped | Publish GitHub release
+v1.0.25 already published; skipping
+```
+
+Green, with the skip stated in the log rather than failing at Publish.
