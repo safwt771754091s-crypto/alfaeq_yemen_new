@@ -277,6 +277,65 @@ def service_headers(service_key, extra=None):
     return headers
 
 
+def check_key(base, service_key):
+    """Prove the key can read and write before a sweep runs for 45 minutes.
+
+    The old `--check-key` printed the storage probe and returned success no
+    matter what it said, so the scheduled sweep reported green while applying
+    nothing (`applied=0 missed=199`).
+    """
+    problems = []
+    key = str(service_key or "").strip()
+    if not key:
+        problems.append("is empty")
+    elif key.startswith(("eyJ", "sb_secret_")):
+        pass
+    elif key.startswith("sb_publishable_"):
+        problems.append(
+            "is the publishable key, which cannot write. Use the service_role "
+            "key (or a secret key) from Project Settings -> API keys."
+        )
+    else:
+        problems.append(
+            f"is not a key: it is {len(key)} characters and starts with "
+            f"{key[:4]!r}, not eyJ or sb_secret_. This is likely the project ref."
+        )
+
+    if problems:
+        for problem in problems:
+            print(f"::error::SUPABASE_SERVICE_ROLE_KEY {problem}")
+        return False
+
+    try:
+        request(f"{base}/rest/v1/products?select=id&limit=1",
+                service_headers(service_key), timeout=30).read()
+        print("rest-read: ok")
+    except urllib.error.HTTPError as error:
+        body = error.read()[:200].decode("utf-8", "replace")
+        print(f"rest-read: http {error.code}: {body}")
+        if error.code in (401, 403):
+            problems.append(
+                f"cannot read products (http {error.code}): it is not a valid "
+                "service_role key for this project"
+            )
+    except (urllib.error.URLError, OSError) as error:
+        print(f"rest-read: network: {error!r}")
+        problems.append("cannot reach the project")
+
+    storage = probe_storage_write(base, service_key)
+    print("storage-write:", storage)
+    if not storage.startswith("ok"):
+        problems.append(f"cannot write to Storage ({storage})")
+
+    if problems:
+        for problem in problems:
+            print(f"::error::SUPABASE_SERVICE_ROLE_KEY {problem}")
+        print("::error::Set the real key: Supabase -> Project Settings -> API keys "
+              "-> service_role (or a secret key), then re-run.")
+        return False
+    return True
+
+
 def upload_object(base, service_key, path, data, content_type):
     url = f"{base}/storage/v1/object/{BUCKET}/{urllib.parse.quote(path)}"
     try:
@@ -365,8 +424,7 @@ def main():
 
     if args.check_key:
         print("service-key", json.dumps(key_diagnostics(args.service_key)))
-        print("storage-write", probe_storage_write(args.url, args.service_key))
-        return
+        return 0 if check_key(args.url, args.service_key) else 1
 
     providers = [p.strip() for p in args.providers.split(",") if p.strip()]
     products = load_products(args.url, args.publishable_key, args.limit, pending_only=not args.overwrite)
@@ -429,6 +487,14 @@ def main():
             json.dump(resolved, handle, ensure_ascii=False, indent=2)
     print(f"DONE applied={state['applied']} missed={state['missed']} failed={state['failed']} dry_run={args.dry_run}")
 
+    # A scheduled sweep that applied nothing and failed some products is not a
+    # success. Reporting green here is how this job ran for weeks with a broken
+    # key while its log read `applied=0 missed=199 failed=1`.
+    if state["failed"]:
+        print(f"::error::{state['failed']} products failed; see the log above.")
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
