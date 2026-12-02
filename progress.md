@@ -1056,3 +1056,74 @@ The same is true of the `eyJ`-only condition in `service_headers()`. It did not 
   the jobs were green, and #266/#267 fix them.
 
 Recorded because an audit trail that keeps a wrong root cause is worse than no audit trail.
+## The replacement key is an anon key — 2026-10-03
+
+The secret was replaced. It is now a real key, but the wrong one. Diagnostic run
+`46977306792` decodes the JWT it receives:
+
+```
+present: True | length: 208
+prefix: eyJhbGciO...
+type: JWT
+  role: anon
+  ref : esvljorjykzgrpnrxnma
+  exp : 2036-09-21T07:00:29 | expired: False
+REST status: 200 | body: [{"id":"super-161041-608"}]
+storage buckets visible: 0
+```
+
+This is real progress: the `Invalid API key` / 20-char-project-ref era is over. The new
+failure is precise: `role: anon` reads products but cannot write Storage, and it sees zero
+buckets. The `anon` key is public by design and ships inside the Flutter app
+(`sb_publishable_...` is its modern form), so it must never be the value of a
+`SUPABASE_SERVICE_ROLE_KEY` secret.
+
+### The hole this exposed
+
+`check_key()` validated the key *shape* only:
+
+```python
+elif key.startswith(("eyJ", "sb_secret_")):
+    pass
+```
+
+An anon key **is** an `eyJ...` JWT, so it cleared every gate. `products` answered `200`,
+and the real failure appeared later as `Bucket not found` — which reads like a missing
+bucket rather than a key with the wrong role.
+
+### Fix (PR #270, merged)
+
+- `jwt_role()` decodes the JWT payload; `check_key()` rejects `role: anon` and names it.
+- The Storage probe explains `Bucket not found` as what an anon key sees, so both symptoms
+  resolve to one cause.
+- Applied to `search_product_images.py` and `auto_product_images.py`.
+
+### Evidence
+
+Local, with a real anon JWT:
+
+```
+anon JWT         -> exit 1
+  ::error::SUPABASE_SERVICE_ROLE_KEY is a valid key but its role is 'anon',
+  not 'service_role'. It can read products yet cannot write to Storage.
+service_role JWT -> passes the shape gate, reaches the network probe (not over-rejected)
+```
+
+Production, after merge (`product-images-automation` run `46979263789`):
+
+```
+success | Guard - service-role key must be present
+failure | Verify service-role key can write to Storage
+  service-key {"len": 208, "kind": "jwt(service_role/anon)", "whitespace": false}
+  ##[error]SUPABASE_SERVICE_ROLE_KEY is a valid key but its role is 'anon',
+  not 'service_role'. ...
+  ##[error]Process completed with exit code 1.
+```
+
+CI green before merge.
+
+### Still needed
+
+Replace the secret with the **`service_role`** value. In the Supabase dashboard the
+`service_role` key is the one labelled `secret`; `anon` / `publishable` are the public ones.
+Until then every image job fails in seconds with a message that names the role.
