@@ -888,3 +888,126 @@ address becomes claimable — those two settings must not be changed independent
 Cleanup: the probe account was deleted through `delete-account`
 (`{"ok":true,"deleted":true}`) and its old password now returns
 `invalid_credentials`. No probe accounts remain.
+
+## Product image jobs were green while doing nothing — 2026-10-03
+
+Task T2 from the handoff. The reported symptom was a 401 in Product Image Search. The
+real finding is worse: **two scheduled jobs could not fail**, so a broken secret produced
+weeks of green runs.
+
+### Root cause 1 — the repository secret is not a key
+
+A read-only diagnostic (`diagnose-supabase-key.yml`, run `46952000033`) prints shape only:
+
+```
+present: True | length: 20
+prefix: esvljorjy...
+type: unknown
+REST status: 401 | body: {"message":"Invalid API key"}
+storage admin status: 400 | body: {"statusCode":"403","message":"Invalid Compact JWS"}
+```
+
+20 characters, and the prefix matches the project ref. So `SUPABASE_SERVICE_ROLE_KEY` holds
+the project ref, not a key. Verified from here that both header modes fail identically, so
+this is not a header problem:
+
+```
+apikey-only -> 401 {"message":"Invalid API key"}
+both        -> 401 {"message":"Invalid API key"}
+```
+
+No code change can fix this. It needs a dashboard action by the owner.
+
+### Root cause 2 — `--check-key` could not fail
+
+```python
+if args.check_key:
+    print("storage-write:", probe_storage_write(args.url, args.service_key))
+    return
+```
+
+The probe answered `http 400 ... headers must have required property 'authorization'` and
+the step still reported **success**. `main()` was also called at module level, so its return
+value was discarded.
+
+### Root cause 3 — the scheduled sweep exited 0 on `applied=0`
+
+Run `46720159761`, all six steps green:
+
+```
+service-key {"len": 20, "kind": "unknown (not a JWT)", "whitespace": false}
+storage-write http 400: {"statusCode":"400","error":"Error","message":"headers must have required property 'authorization'"}
+products=200 pending=200 providers=off,google workers=12
+DONE applied=0 missed=199 failed=1
+```
+
+199 products examined, 0 images linked, reported as a success.
+
+### Root cause 4 — `Bearer` only for legacy keys
+
+`service_headers()` added `Authorization` only when the key started with `eyJ`:
+
+```python
+headers = {"apikey": service_key}
+if str(service_key).startswith("eyJ"):
+    headers["Authorization"] = f"Bearer {service_key}"
+```
+
+Supabase authenticates the Bearer token, so any non-`eyJ` key - including a valid
+`sb_secret_...` - went out with `apikey` alone and was rejected `Invalid API key`. The
+comment claimed `sb_secret_` keys must not be sent as a Bearer; that is wrong. They are
+opaque rather than Compact JWS, but the gateway still expects them in `Authorization`.
+
+### Fixes
+
+| PR | Change |
+|---|---|
+| #266 | `search_product_images.py`: real `check_key` (shape + read + storage write), Bearer for every key, `sys.exit(main())`, guard fails instead of warns |
+| #267 | `auto_product_images.py`: same `check_key`, `sys.exit(main())`, exit 1 when products failed; automation guard fails closed |
+
+### Evidence
+
+`--check-key` now refuses the real secret:
+
+```
+$ SUPABASE_SERVICE_ROLE_KEY=<project ref> python3 tools/search_product_images.py --check-key
+::error::SUPABASE_SERVICE_ROLE_KEY is not a key: it is 20 characters and starts with 'esvl',
+not eyJ or sb_secret_. This is likely the project ref.
+exit=1
+```
+
+and distinguishes a publishable key:
+
+```
+$ SUPABASE_SERVICE_ROLE_KEY=sb_publishable_... --check-key
+::error::SUPABASE_SERVICE_ROLE_KEY is the publishable key, which cannot write.
+exit=1
+```
+
+Header construction, all shapes, sends both headers:
+
+```
+jwt   -> {apikey, Authorization: Bearer}
+sbsec -> {apikey, Authorization: Bearer}
+pub   -> {apikey, Authorization: Bearer}
+ws    -> {apikey: key, Authorization: Bearer key}
+```
+
+Production, after merge - both jobs now stop at the guard instead of sweeping:
+
+```
+product-images-search     run 46955060207: failure | Guard, rest skipped
+  ##[error]SUPABASE_SERVICE_ROLE_KEY does not look like a service_role key (expected eyJ... or sb_secret_...).
+product-images-automation run 46957123284: failure | Guard, rest skipped
+```
+
+CI on both PRs: all checks green before merge.
+
+### Still open
+
+`fix-storage-cache.yml` (last run 2026-11-22) fails on the same fake key with an unhandled
+traceback in `load_product_images`. Its headers were already correct, so it is a genuine
+red run, not a silent one - but it will keep failing until the secret is replaced.
+
+Replacing `SUPABASE_SERVICE_ROLE_KEY` with the real `service_role` key is the one action
+left. Until then these jobs fail in seconds with a message that names the cause.
