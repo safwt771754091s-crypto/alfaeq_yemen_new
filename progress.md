@@ -1011,3 +1011,48 @@ red run, not a silent one - but it will keep failing until the secret is replace
 
 Replacing `SUPABASE_SERVICE_ROLE_KEY` with the real `service_role` key is the one action
 left. Until then these jobs fail in seconds with a message that names the cause.
+
+## Correction — the Bearer header was not the cause — 2026-10-03
+
+The T2 entry above says Supabase rejects a request that carries only `apikey`, and calls the
+`eyJ`-only Bearer a bug. Testing against production shows that is **wrong**, and the record
+should not stand as written.
+
+Measured against the live project with the real publishable key, and with the fake secret:
+
+| key | headers | Storage result |
+|---|---|---|
+| valid | `apikey` only | `400 404 Bucket not found` — **auth passed** |
+| valid | `apikey` + `Bearer` | `400 404 Bucket not found` — auth passed |
+| fake (20-char ref) | `apikey` only | `400 "headers must have required property 'authorization'"` |
+| fake (20-char ref) | `apikey` + `Bearer` | `403 "Invalid Compact JWS"` |
+
+And on PostgREST:
+
+```
+OLD (apikey only)   -> 200
+NEW (both headers)  -> 200
+```
+
+So `apikey` alone is sufficient for a **valid** key, on REST and on Storage. The
+`headers must have required property 'authorization'` error was a **symptom of the fake
+key**: when Storage cannot recognise `apikey`, it falls back to demanding `Authorization`.
+It was never evidence of a missing header.
+
+The same is true of the `eyJ`-only condition in `service_headers()`. It did not cause the
+401; the invalid key did.
+
+### What this changes
+
+- Keeping the change from #266/#267 (send the key in both headers) is still correct and is
+  what Supabase documents, and it is verified safe with a valid key in both formats. It is
+  simply not what was broken.
+- One downside, now measured: with a non-JWS key the Bearer turns a clear
+  `authorization required` into a `403 Invalid Compact JWS`, which points at the wrong
+  thing. The shape check in `check_key` fires before any request, so this no longer misleads
+  in practice.
+- The conclusions that **do** stand: the secret is the project ref; `--check-key` could not
+  fail; `main()` discarded its return value; a sweep exited 0 on `applied=0`. Those are why
+  the jobs were green, and #266/#267 fix them.
+
+Recorded because an audit trail that keeps a wrong root cause is worse than no audit trail.
