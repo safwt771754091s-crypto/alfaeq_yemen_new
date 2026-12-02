@@ -31,6 +31,8 @@ Notes
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -277,6 +279,18 @@ def service_headers(service_key, extra=None):
     return headers
 
 
+def jwt_role(key):
+    """The `role` claim of a Supabase JWT, or None when the key is not a JWT."""
+    parts = str(key or "").strip().split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("role")
+    except (ValueError, binascii.Error):
+        return None
+
+
 def check_key(base, service_key):
     """Prove the key can read and write before a sweep runs for 45 minutes.
 
@@ -288,6 +302,12 @@ def check_key(base, service_key):
     key = str(service_key or "").strip()
     if not key:
         problems.append("is empty")
+    elif key.startswith("eyJ") and jwt_role(key) == "anon":
+        # Shape alone passed a real anon key, which reads but cannot write.
+        problems.append(
+            "is a valid key but its role is 'anon', not 'service_role'. It can "
+            "read products yet cannot write to Storage. Use the service_role key."
+        )
     elif key.startswith(("eyJ", "sb_secret_")):
         pass
     elif key.startswith("sb_publishable_"):
@@ -325,7 +345,11 @@ def check_key(base, service_key):
     storage = probe_storage_write(base, service_key)
     print("storage-write:", storage)
     if not storage.startswith("ok"):
-        problems.append(f"cannot write to Storage ({storage})")
+        hint = ""
+        if "Bucket not found" in storage:
+            hint = (" (the bucket is invisible to this key, which is what an "
+                    "anon key sees: it cannot list or write Storage)")
+        problems.append(f"cannot write to Storage ({storage}){hint}")
 
     if problems:
         for problem in problems:
