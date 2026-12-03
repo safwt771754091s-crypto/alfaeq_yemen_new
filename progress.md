@@ -53,8 +53,19 @@ flutter build web --release  Built build/web (51.4 s)
 flutter build apk --debug    not run locally (no Android SDK); CI build-android-debug passed
 ```
 - New tests: `test/product_thumbnail_test.dart` (6), `test/automation_offline_test.dart` (5).
-- CI on PR #274, commit 7699c555: analyze-and-test (both), build-web,
-  build-android-debug, static-security, contract-and-supply-chain all `success`.
+- CI on PR #274 (7699c555) and on the squash merge fbfdc036: analyze-and-test
+  (both), build-web, build-android-debug, static-security,
+  contract-and-supply-chain all `success`.
+- After merge, `Alfaeq Yemen Android Release` failed once on
+  `Error resolving plugin dev.flutter.flutter-plugin-loader` /
+  `Gradle threw an error while downloading artifacts from the network`. That is a
+  transient Gradle Central outage, not a code failure: `rerun-failed-jobs` passed
+  and the same job passed on 74edad84 minutes earlier.
+- `Supabase Preview` fails with `Remote migration versions not found in local
+  migrations directory`. Pre-existing on 74edad84 (before this change) and this PR
+  touches no migration, so it is unrelated drift in the remote migration history.
+- `Deploy Edge Functions` ran on merge and deployed the updated
+  `developer-control` (workflow run 47012667694, success).
 
 ## Evidence policy
 No task is marked complete from intention or code inspection alone. Record the command/result or GitHub Actions evidence here.
