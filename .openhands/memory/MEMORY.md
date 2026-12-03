@@ -1094,6 +1094,33 @@ flutter pub get && flutter analyze && flutter test && flutter build web --releas
   only the env var (NEON_DATABASE_URL or DATABASE_URL/POSTGRES_URL), not a re-seed.
 - Use the REST `POST /repos/{r}/pulls` endpoint for PRs (create_pr returned 422).
 
+## Live audit + orphan cleanup (2026-12-03)
+- Prod `esvljorjykzgrpnrxnma` audited by simulating real JWTs in rolled-back txns:
+  `begin; set local role authenticated; select set_config('request.jwt.claims','{"sub":"<uid>","role":"authenticated"}',true); ... rollback;`
+  This is the way to test RLS without minting a token — the Management API runs as
+  postgres, so RLS is bypassed unless the role is downgraded this way.
+- Owner `0eebb087-88e9-41c8-9f34-caf890adb54b` verified: is_platform_staff + is_master_owner
+  both true, access_level=100, protected from self-delete (409 owner_account_protected).
+- RLS HOLDS: anon sees 0 rows on users/orders/wallets; a customer sees only self (1 user,
+  1 wallet); self-promotion to owner is a silent no-op (trigger); wallet balance
+  self-increment is a silent no-op. 0 SECURITY DEFINER fns missing search_path.
+- ORPHAN CLEANUP COMPLETE: public.users 57 -> 10, exactly matching auth.users; 0 orphans,
+  1 owner row. 43 clean rows deleted first, then the 4 financial ones. Owner CONFIRMED no
+  real deposit ever existed — the 50 USD "deposit" and 15000 YER balances were all seed data.
+  Delete order children-first: wallet_ledger -> wallet_deposits -> wallets -> users.
+  Core data intact: 3906 products, 1 store, 4 orders, 2 reels, 1 moment.
+- GOTCHA: `orders.customer_id` is ON DELETE RESTRICT — any orphan owning an order blocks
+  its delete. Always split orphans by financial footprint before deleting.
+- PLAY REVIEW ACCOUNT READY (2026-12-03): `play.reviewer@alfaeq.com`, uid
+  `d0e1cabb-77b0-47cb-bce5-f37c8ba64514`, role customer -> WorldHomePage. Credentials in
+  `.secrets-backup/play-reviewer-account.txt` (gitignored). Created via the Admin API with
+  `email_confirm:true` — never flip `mailer_autoconfirm` to make test accounts, it burns the
+  2/hour mailer quota. Login verified; sees 2000 products / 1 store / 2 reels / 1 moment.
+- No trigger creates a `public.wallets` row on signup and the client never inserts one, so
+  new accounts legitimately show a 0 balance. `profile_service` uses maybeSingle + ?? 0.
+- Play blockers left: none in the backend. Next: upload the AAB, fill App access with the
+  reviewer credentials. delete-account live (ACTIVE v7); privacy page 200; analyze 0 errors.
+
 ## Neon agent tooling (2026-11-06, PR #44, merge 89a1a32)
 - Neon CLI v9.5.1 installed at `~/.npm-global/bin/neon` (system npm prefix is root-owned;
   use `--prefix ~/.npm-global`). Official skills in `.agents/skills/` (7 of them), fetched

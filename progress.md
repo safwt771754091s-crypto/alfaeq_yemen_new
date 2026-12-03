@@ -1288,3 +1288,122 @@ v1.0.25 already published; skipping
 ```
 
 Green, with the skip stated in the log rather than failing at Publish.
+
+## Production audit + orphan cleanup (2026-12-03)
+
+Full live audit of `alfaeq_yemen_prod` (ref `esvljorjykzgrpnrxnma`) against the three
+questions: Play readiness, security vulnerabilities, owner editability after release.
+
+### Owner permissions — verified live, not assumed
+
+Simulated an authenticated session in a rolled-back transaction
+(`set local role authenticated` + `request.jwt.claims`) for the owner uid
+`0eebb087-88e9-41c8-9f34-caf890adb54b`:
+
+```
+private.is_platform_staff() = true
+private.is_master_owner()   = true
+role=owner  owner=true  admin=true  developer=true  access_level=100
+```
+
+`delete-account` refuses self-deletion with `409 owner_account_protected`. The owner can
+change content at runtime through `promotions`, `public_site_updates` and `sections`;
+code-level changes still need a store release. There is no `remote_config` layer.
+
+### Security — attack paths tested, not just read
+
+| Attempt (as a real `customer` JWT) | Result |
+| --- | --- |
+| anon `select` on `users` / `orders` / `wallets` | 0 rows |
+| customer reads other users | 1 row (self) |
+| customer reads other wallets | 1 row (self) |
+| `update public.users set owner=true, role='owner'` | no-op, stayed `customer` |
+| `update public.wallets set available_balance += 1000000` | no-op, stayed `0.00` |
+
+`SECURITY DEFINER` functions without a pinned `search_path`: 0. `service_role` key in the
+repo or the web bundle: absent. RLS enabled on 48/48 public tables. `flutter analyze`
+reports 0 errors (135 style infos).
+
+### Orphan cleanup — all 47 removed (owner-authorised second pass)
+
+`public.users` held 57 rows against 10 auth accounts. First pass deleted the 43 with no
+footprint. The remaining 4 carried money, so they were held for an explicit decision; the
+owner authorised deletion and they were removed in a second pass after archiving.
+
+- **43 clean** (no wallet, ledger, deposit, order or store) — deleted first.
+- **4 financial** — deleted second, only after archiving. The owner confirmed **no real
+  deposit ever existed**: all four were seed data, so the archive was removed too.
+  - `e9063748…` — approved, credited 50 USD deposit (`receipt_ref KR-1792952070`,
+    ledger `deposit:8b05ff04…`), reviewed by the fake owner `4d26d5af…`
+  - `24fad6fa…` and a null-uid wallet — 15000 YER each, no deposit trail
+  - `c4932961…` — zero balance, ledger trail only
+
+Delete order was children-first: `wallet_ledger` -> `wallet_deposits` -> `wallets` ->
+`users`, inside one transaction.
+
+Note: `orders.customer_id` is `ON DELETE RESTRICT`, so an orphan holding an order would
+block its delete. None did.
+
+### Post-cleanup verification
+
+```
+auth accounts: 10      public.users: 10      orphans: 0      owner rows: 1
+wallets: 7 rows, every owner has an auth account
+ledger: 0 rows         deposits: 0 rows
+core data intact: 3906 products, 1 store, 4 orders, 2 reels, 1 moment
+dangling wallet/ledger refs: 0
+owner session: is_platform_staff()=true, sees 10 users / 7 wallets
+```
+
+`public.users` now matches `auth.users` exactly — one row per real account, no synthetic
+owners, no seed wallets with balances. The 50 USD "deposit" was seed data, confirmed by the
+owner, not a customer transfer.
+
+### Play review account (2026-12-03)
+
+Created `play.reviewer@alfaeq.com`, uid `d0e1cabb-77b0-47cb-bce5-f37c8ba64514`, role
+`customer` so `AuthGate` routes it to `WorldHomePage`. Credentials are in
+`.secrets-backup/play-reviewer-account.txt` (gitignored) — paste them into Play Console ->
+App content -> App access.
+
+Created through the Admin API with `email_confirm: true` rather than a normal signup, so it
+needs no mailbox and does not consume the 2/hour built-in mailer quota. The project-wide
+`mailer_autoconfirm` setting was left at `False` — do not flip it just to make a test
+account; use the Admin API.
+
+Verified end to end: password login returns a token, the profile trigger created a
+`customer` row, and as that account the reviewer reads 2000 products, 1 store, 2 reels and
+1 moment while still seeing only its own user row. Captcha is disabled, so login is not
+blocked. It has no wallet row; `profile_service` reads it with `maybeSingle()` and defaults
+to 0, so the wallet screen renders.
+
+Note: nothing creates a `public.wallets` row on signup — there is no such trigger and no
+client insert. New accounts legitimately show a zero balance until a wallet is provisioned.
+
+### Wallet provisioning on signup (2026-12-03)
+
+Fixed the gap above. `private.handle_new_user_profile()` now inserts the wallet in the same
+trigger that creates the profile, matching the convention already in the table:
+`account_id = 'acct-<uid>-customer'`, `account_type = 'customer'`, `currency USD`,
+`status active`, balance 0. `on conflict (uid) do nothing` keeps a retried signup safe.
+
+Migration also backfills wallets for existing accounts, so `public.users` and `public.wallets`
+are now 1:1 (11 = 11).
+
+### Wallet leaked on account deletion — found and fixed
+
+Testing the trigger exposed a second defect: deleting a user left its wallet behind.
+`public.wallets` has no foreign key to `public.users` (its primary key is `uid` and nothing
+references it), and `private.handle_deleted_user_profile()` only deleted the profile. One
+orphan wallet appeared immediately.
+
+`handle_deleted_user_profile()` now deletes the wallet first, then the profile, and the
+migration sweeps wallets whose account is already gone. Verified by a full create-then-delete
+cycle: profile 0 rows, wallet 0 rows, totals back to 11/11/11, zero leaked wallets.
+
+Both functions keep `security definer`, `set search_path = ''`, and their existing ACLs
+(`postgres=X`, plus `service_role=X` on the signup one). Triggers remain attached to
+`auth.users`.
+
+No Dart file changed, so the Flutter checkpoint is unaffected; Flutter is not installed in
+this sandbox, so `flutter analyze` / `flutter test` were not run here.
