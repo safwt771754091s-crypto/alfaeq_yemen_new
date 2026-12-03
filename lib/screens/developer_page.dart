@@ -12,6 +12,7 @@ class _DeveloperPageState extends State<DeveloperPage>{
   final _description=TextEditingController();
   bool _allowed=false,_loading=true,_busy=false,_scanning=false;
   String _role='',_status='';
+  bool _automationEnabled=false;
   Map<String,dynamic> _profile={};
   Map<String,int> _counts={};
   List<String> _findings=[];
@@ -31,7 +32,7 @@ class _DeveloperPageState extends State<DeveloperPage>{
       final data=rows.isEmpty?<String,dynamic>{}:Map<String,dynamic>.from(rows.first);
       final role=await _auth.role();final allowed=await _auth.canOpenDeveloperCenter();
       if(mounted)setState((){_role=role;_profile=data;_allowed=allowed;_loading=false;});
-      if(allowed){await _audit('developer_center_access','success');await _loadRuns();}
+      if(allowed){await _audit('developer_center_access','success');await _loadRuns();await _loadAutomationState();}
     }catch(e){if(mounted)setState((){_loading=false;_status='تعذر تحميل المركز: '+e.toString();});}
   }
   Future<void> _executeTask()async{
@@ -46,6 +47,14 @@ class _DeveloperPageState extends State<DeveloperPage>{
     }catch(e){setState(()=>_status='تعذر بدء المهمة: '+e.toString());await _audit('developer_execute_task','failed',details:{'error':e.toString()});}
     finally{if(mounted)setState(()=>_busy=false);}
   }
+  Future<void> _loadAutomationState()async{
+    try{
+      final res=await SupabaseService.client.functions.invoke('developer-control',body:{'action':'automation_status'});
+      final data=res.data is Map?res.data as Map:{};
+      final enabled=data['enabled'];
+      if(mounted&&enabled is bool)setState(()=>_automationEnabled=enabled);
+    }catch(_){}
+  }
   Future<void> _loadRuns()async{
     try{
       final r=await SupabaseService.client.functions.invoke('developer-control',body:{'action':'status'});
@@ -58,12 +67,37 @@ class _DeveloperPageState extends State<DeveloperPage>{
   Future<void> _runAutomation() async {
     setState(()=>_status='جارٍ تشغيل عامل أتمتة الفائق...');
     try {
-      await SupabaseService.client.functions.invoke('developer-control',body:{'action':'run_automation_worker'});
+      final res=await SupabaseService.client.functions.invoke('developer-control',body:{'action':'run_automation_worker'});
+      final data=res.data is Map?res.data as Map:{};
+      if(data['ok']!=true){
+        // Report the worker's own reason instead of claiming success.
+        final detail=(data['worker'] as Map?)?['state']??(data['worker'] as Map?)?['error']??data['error']??'worker_failed';
+        setState(()=>_status='لم تُنفَّذ الأتمتة: '+detail.toString());
+        await _audit('automation_worker_run','failed',details:{'reason':detail.toString()});
+        return;
+      }
       setState(()=>_status='تم تشغيل عامل الأتمتة واستلام النتيجة من Supabase.');
       await _audit('automation_worker_run','accepted');
     } catch(e) {
       setState(()=>_status='تعذر تشغيل الأتمتة: '+e.toString());
       await _audit('automation_worker_run','failed',details:{'error':e.toString()});
+    }
+  }
+
+  Future<void> _setAutomation(bool enabled) async {
+    setState(()=>_status=enabled?'جارٍ تفعيل الأتمتة...':'جارٍ إيقاف الأتمتة...');
+    try {
+      final res=await SupabaseService.client.functions.invoke('developer-control',body:{'action':'set_automation_enabled','enabled':enabled});
+      final data=res.data is Map?res.data as Map:{};
+      if(data['ok']!=true){
+        setState(()=>_status='تعذر تغيير حالة الأتمتة: '+(data['error']??'unknown').toString());
+        return;
+      }
+      setState(()=>_automationEnabled=enabled);
+      setState(()=>_status=enabled?'الأتمتة مفعّلة.':'الأتمتة متوقفة — التطبيق يعمل بدون n8n.');
+      await _audit(enabled?'automation_enable':'automation_disable','success');
+    } catch(e) {
+      setState(()=>_status='تعذر تغيير حالة الأتمتة: '+e.toString());
     }
   }
 
@@ -109,9 +143,17 @@ class _DeveloperPageState extends State<DeveloperPage>{
         const SizedBox(height:8),
         Card(child:ListTile(
           leading:const Icon(Icons.account_tree_outlined),
-          title:const Text('تشغيل عامل الأتمتة'),
-          subtitle:const Text('معالجة Event Inbox وإرسال الأحداث إلى n8n عبر طبقة Supabase.'),
-          trailing:FilledButton.icon(onPressed:_busy?null:_runAutomation,icon:const Icon(Icons.play_arrow),label:const Text('تشغيل')),
+          title:const Text('الأتمتة الخارجية (n8n)'),
+          subtitle:Text(_automationEnabled
+              ? 'مفعّلة — تُرسل الأحداث إلى n8n. أوقفها إذا لم يكن n8n يعمل.'
+              : 'متوقفة — التطبيق يعمل بالكامل بدون n8n.'),
+          trailing:Switch(value:_automationEnabled,onChanged:_busy?null:_setAutomation),
+        )),
+        Card(child:ListTile(
+          leading:const Icon(Icons.play_circle_outline),
+          title:const Text('تشغيل عامل الأتمتة الآن'),
+          subtitle:const Text('معالجة Event Inbox وتسليم الأحداث المعلّقة.'),
+          trailing:FilledButton.icon(onPressed:(_busy||!_automationEnabled)?null:_runAutomation,icon:const Icon(Icons.play_arrow),label:const Text('تشغيل')),
         )),
         const SizedBox(height:18),
         const Text('الفحص والأمان',style:TextStyle(fontSize:19,fontWeight:FontWeight.w900)),

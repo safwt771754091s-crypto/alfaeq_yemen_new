@@ -6,6 +6,56 @@
 - Current automation architecture documented in README: Supabase automation_events → automation-worker → n8n.
 - Next engineering target: connect order_service, inventory, and merchant through explicit event contracts.
 
+## Product visual identity + running without n8n — 2026-10-03
+- Scope: give products with no image a real visual identity, and make the app run
+  correctly with automation switched off. No schema or RLS changes.
+
+### 1. Products with missing images
+- Root cause: every product screen fell back to a grey box with a generic icon, so
+  products without a picture looked identical in a grid. `catalog_service` already
+  mapped `image_url`/`imageUrl`/`image`; the gap was presentation only.
+- Added `lib/widgets/product_thumbnail.dart`: `ProductThumbnail` (initials on a
+  name-derived palette) and `ProductImage` (network image with the same fallback
+  when the URL is empty *or* the load fails).
+- Initials use `RegExp(r'[A-Za-z\u0600-\u06FF]')`. Dart `\W` treats Arabic letters
+  as non-word characters and stripped every Arabic name to nothing — a real bug
+  caught by the widget tests, not by inspection.
+- Applied in `main.dart` (product tile), `mini_programs_page.dart` (grid),
+  `product_detail_page.dart` and `search_page.dart`. `size: null` fills the parent
+  for grid/hero cells; a fixed size is used in lists.
+- No storage, keys, or new dependencies: the identity is derived from the name.
+
+### 2. Running without n8n
+- Root cause of the "false success": `developer_page._runAutomation()` awaited
+  `functions.invoke` and then printed "تم تشغيل عامل الأتمتة" unconditionally. The
+  worker answers `200 {ok:true,state:"disabled"}` when n8n is off, so the UI
+  claimed a run that never happened. `developer-control` also returned `202` for
+  any 2xx body.
+- Fixed in `supabase/functions/developer-control/index.ts`: `workerOk` requires
+  `r.ok && data.ok === true`; failures answer `500`.
+- Added `set_automation_enabled` so the owner can switch the n8n endpoint off from
+  the app. With it off, `dispatch_automation_event()` short-circuits and the worker
+  returns `state:"disabled"` — both are clean no-ops, not errors.
+- `automation_status` now returns the live `enabled` flag; the page loads it and
+  renders a switch plus a status line.
+- Verified order creation does **not** depend on n8n: `enqueue_order_created_event`
+  writes `order.created` into `automation_event_inbox` in the same transaction and
+  makes no network call.
+- Live probe of the deployed worker returned `401 unauthorized` rather than
+  `disabled`, which proves the n8n endpoint is still enabled in production. The
+  switch is the way to turn it off.
+
+### Evidence
+```
+flutter test                 253 passed / 1 skipped
+flutter analyze              0 errors (132 pre-existing style infos)
+flutter build web --release  Built build/web (51.4 s)
+flutter build apk --debug    not run locally (no Android SDK); CI build-android-debug passed
+```
+- New tests: `test/product_thumbnail_test.dart` (6), `test/automation_offline_test.dart` (5).
+- CI on PR #274, commit 7699c555: analyze-and-test (both), build-web,
+  build-android-debug, static-security, contract-and-supply-chain all `success`.
+
 ## Evidence policy
 No task is marked complete from intention or code inspection alone. Record the command/result or GitHub Actions evidence here.
 
