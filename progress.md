@@ -1462,3 +1462,33 @@ handler should coalesce by product id.
 
 Separately found: 8 products in the live catalogue have `price = 0.00`, which blocks checkout
 for them. The new handler flags them; the prices need a human decision.
+
+### Final state after the drain (PR #281 merged, `3933d6be`)
+
+```
+automation_event_inbox   7675 processed / 0 pending / 0 with last_error
+automation_events        1018 processed / 0 pending
+products flagged            8, all invalid_price
+```
+
+Actions actually executed: 6015 `product.sync`, 1359 `product.reindex` (the first deploy,
+before the handler did real work), 91 `chat.track`, 86 `record_only`, 48 `order.track`,
+23 `ledger.audit`, 21 `store.track`.
+
+### What this platform still cannot do (measured, not guessed)
+
+These are the gaps that matter more than the automation bug I just fixed:
+
+- **Nothing can be bought.** `payment_providers` is empty and `wallet_deposits` is empty.
+  There is no payment rail, so no order can complete. The 4 orders in the database are all
+  `cancelled`.
+- **Nobody is notified.** `device_tokens` is empty and so is `private.push_dispatch_config`,
+  so push has no destination and no credentials. The `login_events -> enqueue_login_event_email`
+  trigger exists, but email delivery depends on provider configuration that is not set.
+- **The queue has no backpressure.** Every product write enqueues an event with a dedupe key
+  that includes `updated_at`, so a re-import of 4400 products creates 4400 distinct events.
+  Draining 7675 events took ~50 minutes of continuous invocation. Under real traffic this
+  grows faster than the worker drains it. The importer should batch, or the handler should
+  coalesce per product id and keep only the latest event.
+
+Next feature should be one of those three, in that order.
