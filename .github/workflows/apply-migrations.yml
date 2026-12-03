@@ -144,14 +144,23 @@ jobs:
           enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RAW")
           echo "SUPABASE_DB_URL holds a bare password; testing candidate hosts for ${ref}."
 
+          # A failed login and a missing tenant look alike in the psql output, so
+          # report the two causes separately instead of letting the loop decide.
+          # A wrong password and a wrong host both end in "authentication failed".
+          #
           # The pooler host embeds the region, which is not discoverable without
           # a working connection. This project runs in ap-northeast-1 (Tokyo),
           # so try that first; db.<ref> is IPv6-only on current projects and a
           # GitHub runner has no IPv6 route, so the pooler is the only option.
+          # Port 6543 is the transaction pooler; 5432 on the same host is the
+          # session pooler, which is what a migration run wants.
           candidates="aws-0-ap-northeast-1.pooler.supabase.com:5432
+          aws-0-ap-northeast-1.pooler.supabase.com:6543
           aws-1-ap-northeast-1.pooler.supabase.com:5432
           db.${ref}.supabase.co:5432"
 
+          wrong_password=0
+          tenant_missing=0
           for host in $candidates; do
             url="postgresql://postgres.${ref}:${enc}@${host}/postgres?connect_timeout=8"
             echo "::add-mask::$url"
@@ -160,10 +169,21 @@ jobs:
               echo "DB_URL=$url" >> "$GITHUB_ENV"
               exit 0
             fi
-            echo "  ${host}: $(tr -d '\n' < /tmp/psql_err | cut -c1-160)"
+            err=$(tr -d '\n' < /tmp/psql_err | cut -c1-200)
+            echo "  ${host}: ${err}"
+            case "$err" in
+              *"password authentication failed"*) wrong_password=$((wrong_password + 1)) ;;
+              *"ENOTFOUND"*|*"no such host"*|*"Tenant"*|*"tenant"*) tenant_missing=$((tenant_missing + 1)) ;;
+            esac
           done
 
-          echo "::error::No candidate host accepted the password. The value may be the wrong password, or the project may use a region not listed here - paste the full URI from the dashboard instead."
+          if [ "$wrong_password" -gt 0 ] && [ "$tenant_missing" -eq 0 ]; then
+            echo "::error::The database host is reachable but rejected the password. SUPABASE_DB_URL holds the wrong database password. Reset it in Supabase -> Project Settings -> Database -> Reset database password, then update the secret with the new value."
+          elif [ "$tenant_missing" -gt 0 ] && [ "$wrong_password" -eq 0 ]; then
+            echo "::error::No host knows this project ref, so the pooler region is wrong. Copy the full URI from Supabase -> Project Settings -> Database -> Connection string -> URI."
+          else
+            echo "::error::Neither a password nor a host was accepted. Paste the full postgresql:// URI from Supabase -> Project Settings -> Database -> Connection string -> URI instead of a bare password."
+          fi
           exit 1
 
       - name: Connectivity check
