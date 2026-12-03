@@ -27,7 +27,7 @@ Deno.serve(async (req: Request) => {
 
   const body = await req.json().catch(() => ({}));
   const requestedLimit = Number(body?.limit ?? 5);
-  const limit = Number.isFinite(requestedLimit) ? Math.min(5, Math.max(1, Math.floor(requestedLimit))) : 5;
+  const limit = Number.isFinite(requestedLimit) ? Math.min(10, Math.max(1, Math.floor(requestedLimit))) : 10;
   const includeLegacy = body?.includeLegacy === true;
 
   const send = async (payload: Record<string, unknown>) => {
@@ -187,20 +187,20 @@ Deno.serve(async (req: Request) => {
   };
   const EXTERNAL_ENDPOINT_REACHABLE = await probeEndpoint();
 
-  // New durable ingress path.
-  const { data: inboxRows, error: inboxError } = await admin.from("automation_event_inbox")
-    .select("*").eq("status", "received").lte("available_at", new Date().toISOString()).lt("attempts", 10)
-    .order("available_at", { ascending: true }).order("received_at", { ascending: true }).limit(Math.ceil(limit / 2));
+  // New durable ingress path. The database claims a priority-ordered batch
+  // atomically with SKIP LOCKED, so overlapping cron invocations cannot claim
+  // the same event and order/payment work is not stuck behind bulk catalog sync.
+  const inboxLimit = includeLegacy ? Math.ceil(limit / 2) : limit;
+  const { data: inboxRows, error: inboxError } = await admin.rpc("claim_automation_inbox_events", {
+    p_limit: inboxLimit,
+  });
 
-  if (inboxError) return Response.json({ ok: false, error: "inbox_select_failed", detail: inboxError.message }, { status: 500 });
+  if (inboxError) return Response.json({ ok: false, error: "inbox_claim_failed", detail: inboxError.message }, { status: 500 });
 
   for (const event of inboxRows ?? []) {
-    const nextAttempt = (Number(event.attempts) || 0) + 1;
-    const { data: claimedRows, error: claimError } = await admin.from("automation_event_inbox")
-      .update({ status: "processing", attempts: nextAttempt, last_error: null, processing_at: new Date().toISOString() })
-      .eq("id", event.id).eq("status", "received").select("id");
-
-    if (claimError || !claimedRows?.length) continue;
+    const nextAttempt = Number(event.attempts) || 1;
+    const claimTimestamp = String(event.processing_at ?? "");
+    if (!claimTimestamp) continue;
     claimed++;
 
     const payload = {
@@ -225,7 +225,7 @@ Deno.serve(async (req: Request) => {
       await admin.from("automation_event_inbox").update({
         status: "processed", processed_at: new Date().toISOString(), last_error: null, processing_at: null,
         action, action_result: { ...result, external: external.ok ? "delivered" : "skipped" },
-      }).eq("id", event.id);
+      }).eq("id", event.id).eq("status", "processing").eq("processing_at", claimTimestamp);
       processed++;
     } catch (error) {
       const delay = Math.min(3600, Math.max(15, Math.pow(2, nextAttempt) * 15));
@@ -234,7 +234,7 @@ Deno.serve(async (req: Request) => {
         available_at: new Date(Date.now() + delay * 1000).toISOString(),
         last_error: String(error).slice(0, 2000),
         processing_at: null,
-      }).eq("id", event.id);
+      }).eq("id", event.id).eq("status", "processing").eq("processing_at", claimTimestamp);
       failed++;
       errors.push({ eventId: String(event.event_id), detail: String(error).slice(0, 1000) });
     }
