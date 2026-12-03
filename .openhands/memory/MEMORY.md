@@ -1,3 +1,29 @@
+## Product thumbnails + automation can be off (2026-10-03, PR #274, merge fbfdc036)
+- `lib/widgets/product_thumbnail.dart` has TWO widgets: `ProductThumbnail(name)`
+  (initials on a name-derived palette) and `ProductImage(imageUrl, name)` (network
+  image that falls back to the same initials). `size: null` means "fill the parent"
+  for grid/hero cells; a number is used in lists. Wired into main.dart,
+  mini_programs_page, product_detail_page, search_page.
+- GOTCHA: Dart `\W` treats Arabic letters as NON-word characters, so
+  `replaceAll(RegExp(r'\W'),'')` erases an all-Arabic name to ''. Use
+  `RegExp(r'[A-Za-z\u0600-\u06FF]')`.
+- Widget goldens: `flutter test --update-goldens`, then inspect the PNG with PIL
+  (no image viewer in the sandbox) and verify distinctness numerically rather than
+  by eye.
+- `flutter build apk` FAILS locally (no Android SDK / ANDROID_HOME). CI's
+  `build-android-debug` job does build it — use CI for APK evidence.
+- Automation OFF is a first-class state, not an error: `dispatch_automation_event()`
+  returns early when `automation_endpoints.enabled=false`, and `automation-worker`
+  answers `200 {ok:true,state:"disabled"}`. `order.created` never touches n8n; it is
+  written to `automation_event_inbox` in the same transaction
+  (`20260929010000_order_created_transactional_event.sql`).
+- FALSE-SUCCESS PATTERN: `functions.invoke(...)` followed by an unconditional success
+  message. Always check `data['ok']`. `developer-control` now computes
+  `workerOk = r.ok && data.ok===true` and answers 500 otherwise;
+  `set_automation_enabled` toggles the endpoint from the app.
+- Probe trick: POST `{}` to the deployed `automation-worker` returns 401 when the
+  endpoint is ENABLED (auth runs first) and `{ok:true,state:"disabled"}` when off —
+  distinguishes the two states without credentials.
 
 ## التشغيل الآلي: أخطاء المهلة (2026-11-18، PR #50 + #51)
 - فشل "Timed out: command timed out or was killed" **له سببان**، وكلاهما أُصلح:
@@ -1368,3 +1394,32 @@ confirm exit 1, restore. A gate never seen failing is decoration.
   and `20260929203000_harden_support_chat_rpc_authorization.sql` create policies
   without `if not exists`. Never blanket-replay the directory.
 
+
+## Security audit of the Flutter app (2026-10-03, PR #277, merged 89fdaaba)
+- This repo is Flutter → Supabase, not the FastAPI legal-corpus app described in the older
+  entries above. Live project ref `esvljorjykzgrpnrxnma`; the publishable key
+  (`sb_publishable_...`) is public by design and safe to use for anon probes.
+- `SUPABASE_ACCESS_TOKEN` in the sandbox is a 20-char placeholder, so the Management API
+  always returns 401, and the `supabase` CLI is not installed. GitHub Actions secrets are
+  empty too, so there is no service-role key available. Verify grants by reading the
+  migration files and probing the REST API instead.
+- POSTGREST GOTCHA: a PATCH matching 0 rows still returns **204**, which looks like a
+  successful unauthorised write. Always re-read the row (or compare a control row) before
+  declaring an RLS hole. `settings` and `products` both "wrote" 204 with no actual change.
+- `public.users` is created outside the migrations and carries `role/admin/developer/owner`
+  flags. RLS exposes a user's own row, but PATCHing `owner=true` is silently a no-op, so
+  privilege escalation is closed.
+- Order pricing is server-side in `private.create_order_internal`, which reads
+  `products.price` under `FOR UPDATE`; the client cannot inject a price.
+  `wallet_credit`, `wallet_debit`, `create_order`, `reserve_order_inventory` and
+  `claim_automation_events` all return 42501 for anon and for a signed-in customer.
+  `admin-users` and `create-merchant-invite` return 403. Storage `media` upload returns 403.
+- OPEN FINDINGS that only the owner can fix in the dashboard: (1) email confirmation is
+  DISABLED — `/auth/v1/signup` returns an already-confirmed user, so unowned addresses can
+  register; (2) the server-side password minimum is 6 (the client now asks for 8);
+  (3) `public.categories` is missing on production (PGRST205) while the storefront calls it.
+- Probing signup creates real accounts. Use invalid-domain emails and always clean up with
+  `POST /functions/v1/delete-account` using that user's own token; it returns
+  `{"ok":true,"deleted":true}`.
+- Fix shipped: `lib/core/safe_launch.dart` `safeLaunchUri` (allowlist http/https/tel/mailto)
+  replaced bare `uri.hasScheme` checks on server-authored links; password floor raised to 8.

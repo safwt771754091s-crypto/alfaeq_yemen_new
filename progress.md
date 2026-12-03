@@ -29,7 +29,7 @@ owner action because they live in the Supabase dashboard.
 ### Open (owner action, no agent credentials)
 1. Email confirmation is **disabled** — signup returns an already-confirmed user.
 2. Server-side password minimum is still 6; the client fix does not bind the API.
-3. `public.categories` missing on production (`PGRST205`) while the storefront calls it.
+3. `public.categories` does not exist on production (`PGRST205`); no client code calls it, so this is dead schema drift, not a live bug.
 
 ### Evidence
 - `flutter test` -> 271 passed, 1 skipped. `flutter analyze` -> 0 errors, 0 warnings.
