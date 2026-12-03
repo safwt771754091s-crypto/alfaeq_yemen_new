@@ -1,5 +1,41 @@
 # Alfaeq Yemen — Engineering Progress
 
+## Security audit — 2026-10-03 (PR #277)
+
+Full audit of grants, RLS, RPCs, Edge Functions and client URL handling against
+the live production project. Two client-side fixes shipped; three findings need
+owner action because they live in the Supabase dashboard.
+
+### Fixed
+- **Unsafe URL schemes.** Site-update `cta_url` and scanned QR payloads were
+  launched after `uri.hasScheme`, which also accepts `javascript:`, `data:` and
+  `file:`. Added `lib/core/safe_launch.dart` (`safeLaunchUri`, allowlist
+  http/https/tel/mailto) and applied it in `world_home_page.dart` and
+  `search_page.dart`. Covered by `test/safe_launch_test.dart` (6 cases).
+- **Password floor** raised 6 -> 8 in login, reset and change-password forms.
+- **`tools/audit_definer_grants.py`** ignored `REVOKE EXECUTE ON ALL FUNCTIONS
+  IN SCHEMA`, so it falsely flagged 32 `private` functions as anon-executable.
+
+### Verified clean (live probes, anon + signed-in customer)
+- Money RPCs (`wallet_credit`, `wallet_debit`, `create_order`,
+  `reserve_order_inventory`, `claim_automation_events`) -> `42501`.
+- Direct `INSERT`/`UPDATE` on `wallets`, `orders`, `users`, `settings`,
+  `audit_logs`, `products` -> RLS denied. Self-promotion to `owner` is a no-op.
+- `admin-users`, `create-merchant-invite` -> `403` for a customer token.
+- Storage `media` upload -> `403`; `notification_webhook_secrets` -> `403`.
+- Order pricing is server-side (`create_order_internal` reads
+  `products.price` under `FOR UPDATE`); the client cannot supply a price.
+
+### Open (owner action, no agent credentials)
+1. Email confirmation is **disabled** — signup returns an already-confirmed user.
+2. Server-side password minimum is still 6; the client fix does not bind the API.
+3. `public.categories` missing on production (`PGRST205`) while the storefront calls it.
+
+### Evidence
+- `flutter test` -> 271 passed, 1 skipped. `flutter analyze` -> 0 errors, 0 warnings.
+- PR #277 checks: analyze-and-test, build-web, build-android-debug,
+  static-security, contract-and-supply-chain all success.
+
 ## Current state
 - Harness foundation branch: `feat/harness-engineering`
 - Production backend contract: Supabase is the source of truth.

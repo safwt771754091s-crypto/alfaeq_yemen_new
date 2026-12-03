@@ -112,7 +112,7 @@ class _LoginPageState extends State<LoginPage> {
     if (error.contains('email_address_invalid') || error.contains('invalid format')) {
       return 'أدخل بريدًا إلكترونيًا صحيحًا (مثال: name@gmail.com).';
     }
-    if (error.contains('weak_password')) return 'كلمة المرور ضعيفة. استخدم 6 أحرف أو أكثر.';
+    if (error.contains('weak_password')) return 'كلمة المرور ضعيفة. استخدم 8 أحرف أو أكثر.';
     if (error.contains('over_email_send_rate_limit') || error.contains('rate limit')) {
       return 'محاولات كثيرة. انتظر قليلاً ثم حاول مرة أخرى.';
     }
@@ -136,7 +136,7 @@ class _LoginPageState extends State<LoginPage> {
     if (error.contains('invalid-credential') || error.contains('wrong-password')) return 'البريد الإلكتروني أو كلمة المرور غير صحيحة.';
     if (error.contains('user-not-found')) return 'لا يوجد حساب بهذا البريد الإلكتروني.';
     if (error.contains('email-already-in-use')) return 'البريد الإلكتروني مستخدم بالفعل.';
-    if (error.contains('weak-password')) return 'كلمة المرور ضعيفة. استخدم 6 أحرف أو أكثر.';
+    if (error.contains('weak-password')) return 'كلمة المرور ضعيفة. استخدم 8 أحرف أو أكثر.';
     if (error.contains('invalid-email')) return 'أدخل بريدًا إلكترونيًا صحيحًا.';
     if (error.contains('network-request-failed') || error.contains('Failed to fetch') || error.contains('SocketException') || error.contains('ClientException') || error.contains('XMLHttpRequest') || error.contains('Unable to connect') || error.contains('Connection failed') || error.contains('Connection closed') || error.contains('connection reset') || error.contains('HandshakeException') || error.contains('TimeoutException') || error.contains('timed out')) {
       return 'تعذر الاتصال بخادم الفائق يمن. تحقق من اتصال الإنترنت ثم أعد المحاولة.';
@@ -168,7 +168,7 @@ class _LoginPageState extends State<LoginPage> {
               const SizedBox(height: 12),
             ],
             TextFormField(controller: _email, keyboardType: TextInputType.emailAddress, textInputAction: TextInputAction.next, decoration: const InputDecoration(labelText: 'البريد الإلكتروني', prefixIcon: Icon(Icons.email_outlined)), validator: (v) => v == null || !v.contains('@') ? 'أدخل بريدًا صحيحًا' : null), const SizedBox(height: 12),
-            TextFormField(controller: _password, obscureText: _obscure, onFieldSubmitted: (_) => _submit(), decoration: InputDecoration(labelText: 'كلمة المرور', prefixIcon: const Icon(Icons.lock_outline), suffixIcon: IconButton(onPressed: () => setState(() => _obscure = !_obscure), icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off))), validator: (v) => v == null || v.length < 6 ? 'كلمة المرور 6 أحرف على الأقل' : null),
+            TextFormField(controller: _password, obscureText: _obscure, onFieldSubmitted: (_) => _submit(), decoration: InputDecoration(labelText: 'كلمة المرور', prefixIcon: const Icon(Icons.lock_outline), suffixIcon: IconButton(onPressed: () => setState(() => _obscure = !_obscure), icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off))), validator: (v) => v == null || v.length < 8 ? 'كلمة المرور 8 أحرف على الأقل' : null),
             if (!_register) ...[const SizedBox(height: 8), SizedBox(width: double.infinity, child: OutlinedButton.icon(onPressed: _loading ? null : _forgotPassword, icon: const Icon(Icons.lock_reset_rounded), label: const Text('نسيت كلمة المرور؟', style: TextStyle(fontWeight: FontWeight.w800))))],
             const SizedBox(height: 14), SizedBox(width: double.infinity, child: FilledButton(onPressed: _loading ? null : _submit, child: _loading ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)) : Text(_register ? 'إنشاء الحساب' : 'تسجيل الدخول'))),
             if (AuthService.googleAuthEnabled) ...[
