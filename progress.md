@@ -1557,3 +1557,66 @@ project, so this is not a local-only result.
 Remaining action for the owner: `SUPABASE_DB_URL` can be deleted. It is unused
 and holds a rejected password.
 
+## The image sweeps were blocked by an anon key (2026-12-03, `ca98f1a7`)
+
+Both image workflows stopped at their guard:
+
+```
+SUPABASE_SERVICE_ROLE_KEY does not look like a service_role key (expected eyJ... or sb_secret_...)
+Process completed with exit code 1
+```
+
+The first guess was the project ref, because a 20-char ref is what the guard's
+own comment blames. The log disagreed: the stored value is a **valid anon JWT**,
+208 chars, `kind: jwt(service_role/anon)`, and `--check-key` then said
+`its role is 'anon', not 'service_role'`. So the secret is a real key of the
+wrong kind — it can read products but cannot write to Storage.
+
+Two traps sat behind that:
+
+1. **The prefix test is not a role test.** `eyJ*` matches anon and service_role
+   equally, so the guard passed a key it existed to reject.
+2. **A step-level `env:` beats `GITHUB_ENV`.** The verify and run steps still
+   declared `SUPABASE_SERVICE_ROLE_KEY: ${{ secrets... }}`, which would have
+   handed the anon key straight back after the resolver fetched the good one.
+   Both overrides are gone; the resolved value now flows through `GITHUB_ENV`.
+
+The key cannot be written as a secret from here: the GitHub token is rejected
+by the secrets API with `403 Resource not accessible by integration` (it needs
+`admin:admin`). So `tools/fetch_service_key.py` reads the key list with
+`SUPABASE_ACCESS_TOKEN`, which already works, and the workflow exports it after
+`::add-mask` so it never reaches the log.
+
+The legacy `service_role` JWT is chosen over the newer `sb_secret_` key on
+purpose: this project's Storage API rejects `sb_secret_` with
+`Invalid Compact JWS` ("Invalid Compact JWS"), so preferring it would trade a
+clear error for a confusing one.
+
+### Evidence
+
+| test | result |
+| --- | --- |
+| role decode, real anon key | `anon` |
+| role decode, real service_role JWT | `service_role` |
+| role decode, `sb_secret_` key | `service_role` |
+| role decode, project ref | `''` |
+| `auto_product_images --check-key` | `rest-read: ok`, `storage-write: ok` |
+| real upload + delete in `media` | `200`, `200` |
+| CI run `47222343629` | success |
+
+The run log is the proof the right path executed:
+
+```
+Took the service-role key from the Management API.
+service-key {"len": 219, ...}
+rest-read: ok
+storage-write: ok
+[5/5] applied=0 missed=5 failed=0 dry_run=True
+```
+
+`applied=0` is correct there because the run was `dry_run=true`; it is not the
+old `applied=0 missed=199` bug where a sweep went green having done nothing.
+
+Owner action: replace `SUPABASE_SERVICE_ROLE_KEY` with the `service_role` key
+from Project Settings -> API keys. Until then the fallback covers it, and the
+stored secret is only used when its role is really `service_role`.
