@@ -13,9 +13,13 @@ name: Apply Migrations
 # filename with a checksum, so a migration runs at most once and a re-run is a
 # no-op. The ledger is created by this workflow, so it needs no bootstrap step.
 #
-# Requires a repo secret SUPABASE_DB_URL: either the full Postgres URI or just
-# the database password (the workflow builds the URI and probes known hosts).
-# It is never printed.
+# Requires a repo secret SUPABASE_ACCESS_TOKEN: a Supabase personal access
+# token (sbp_...). It runs the SQL through the Management API, so no database
+# password is needed. SUPABASE_DB_URL is no longer used: the stored password was
+# rejected and every run failed before applying anything.
+#
+# The SQL itself lives in tools/apply_migrations.py so it can be tested locally
+# without a workflow run.
 #
 # The previous version was workflow_dispatch-only, so merging never reached
 # production and every fix looked broken after deploy. That is why this runs on
@@ -60,10 +64,10 @@ jobs:
           # needs history. The default fetch-depth of 1 makes that diff fail.
           fetch-depth: 0
 
-      - name: Guard — secret present
+      - name: Guard - a way to reach the database
         run: |
-          if [ -z "${{ secrets.SUPABASE_DB_URL }}" ]; then
-            echo "::error::SUPABASE_DB_URL is not set. Add it under Settings -> Secrets and variables -> Actions."
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "::error::SUPABASE_ACCESS_TOKEN is not set. Add a Supabase personal access token (sbp_...) under Settings -> Secrets and variables -> Actions. It replaces the database password, which is no longer used."
             exit 1
           fi
 
@@ -73,13 +77,8 @@ jobs:
           FILES: ${{ inputs.files }}
         run: |
           set -e
-          if [ -z "${MODE:-}" ]; then
-            # Push trigger: no inputs exist, the file list is computed later.
-            echo "Push trigger: migrations will be selected from the ledger."
-            exit 0
-          fi
-          if [ "$MODE" = "all" ]; then
-            echo "Mode all: every unapplied migration will be selected."
+          if [ -z "${MODE:-}" ] || [ "$MODE" = "all" ]; then
+            echo "Every unapplied migration will be selected."
             exit 0
           fi
           if [ -z "$FILES" ]; then
@@ -98,240 +97,46 @@ jobs:
           done
           echo "Files to apply: $FILES"
 
-      - name: Install psql
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
-
-      - name: Resolve the connection string
+      - name: Apply migrations through the Management API
         env:
-          RAW_SECRET: ${{ secrets.SUPABASE_DB_URL }}
-        run: |
-          set -euo pipefail
-          # A paste from a chat window or a password manager often carries a
-          # trailing newline or space. Percent-encoding that turns it into
-          # %0A / %20 and the server reports a wrong password, so strip first.
-          RAW=$(printf '%s' "${RAW_SECRET:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-          if [ -z "$RAW" ]; then
-            echo "::error::SUPABASE_DB_URL is empty. Add the connection string under Settings -> Secrets and variables -> Actions."
-            exit 1
-          fi
-
-          case "$RAW" in
-            postgresql://*|postgres://*)
-              echo "::add-mask::$RAW"
-              echo "DB_URL=$RAW" >> "$GITHUB_ENV"
-              echo "SUPABASE_DB_URL holds a full URI."
-              exit 0
-              ;;
-          esac
-
-          # A bare value is a project ref or the database password. A ref cannot
-          # become a connection string without the password, and pasting it here
-          # is the likeliest mistake, so name it instead of letting psql fail
-          # with a local-socket error that says nothing about the cause.
-          if printf '%s' "$RAW" | grep -qE '^[a-z]{20}$'; then
-            echo "::error::SUPABASE_DB_URL holds a project ref, not a connection string. Copy the URI from Supabase -> Project Settings -> Database -> Connection string -> URI."
-            exit 1
-          fi
-
-          ref=$(grep -rhoE 'https://[a-z]{20}\.supabase\.co' lib/ | head -1 | cut -d/ -f3 | cut -d. -f1)
-          if [ -z "$ref" ]; then
-            echo "::error::Could not read the Supabase project ref from lib/, so a bare password cannot be expanded. Paste the full postgresql:// URI instead."
-            exit 1
-          fi
-
-          # Percent-encode: a literal @, # or : in the password truncates the
-          # userinfo and turns into a login failure that looks like a bad secret.
-          enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RAW")
-          echo "SUPABASE_DB_URL holds a bare password; testing candidate hosts for ${ref}."
-
-          # A failed login and a missing tenant look alike in the psql output, so
-          # report the two causes separately instead of letting the loop decide.
-          # A wrong password and a wrong host both end in "authentication failed".
-          #
-          # The pooler host embeds the region, which is not discoverable without
-          # a working connection. This project runs in ap-northeast-1 (Tokyo),
-          # so try that first; db.<ref> is IPv6-only on current projects and a
-          # GitHub runner has no IPv6 route, so the pooler is the only option.
-          # Port 6543 is the transaction pooler; 5432 on the same host is the
-          # session pooler, which is what a migration run wants.
-          candidates="aws-0-ap-northeast-1.pooler.supabase.com:5432
-          aws-0-ap-northeast-1.pooler.supabase.com:6543
-          aws-1-ap-northeast-1.pooler.supabase.com:5432
-          db.${ref}.supabase.co:5432"
-
-          wrong_password=0
-          tenant_missing=0
-          for host in $candidates; do
-            url="postgresql://postgres.${ref}:${enc}@${host}/postgres?connect_timeout=8"
-            echo "::add-mask::$url"
-            if psql "$url" -v ON_ERROR_STOP=1 -tAc "select 1" >/dev/null 2>/tmp/psql_err; then
-              echo "Connected through ${host}."
-              echo "DB_URL=$url" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            err=$(tr -d '\n' < /tmp/psql_err | cut -c1-200)
-            echo "  ${host}: ${err}"
-            case "$err" in
-              *"password authentication failed"*) wrong_password=$((wrong_password + 1)) ;;
-              *"ENOTFOUND"*|*"no such host"*|*"Tenant"*|*"tenant"*) tenant_missing=$((tenant_missing + 1)) ;;
-            esac
-          done
-
-          if [ "$wrong_password" -gt 0 ]; then
-            # One host answered "password authentication failed", which means the
-            # host exists, the user exists, and only the password is rejected.
-            # A second host returning ENOTFOUND says nothing against that, so the
-            # password answer wins.
-            echo "::error::The database host is reachable and the user exists, but the password was rejected. SUPABASE_DB_URL holds the wrong database password. Reset it in Supabase -> Project Settings -> Database -> Reset database password, then update the secret with the new value."
-          elif [ "$tenant_missing" -gt 0 ]; then
-            echo "::error::No host knows this project ref, so the pooler region is wrong. Copy the full URI from Supabase -> Project Settings -> Database -> Connection string -> URI."
-          else
-            echo "::error::No host was reachable at all. Paste the full postgresql:// URI from Supabase -> Project Settings -> Database -> Connection string -> URI instead of a bare password."
-          fi
-          exit 1
-
-      - name: Connectivity check
-        env:
-          DB_URL: ${{ env.DB_URL }}
-        run: psql "$DB_URL" -v ON_ERROR_STOP=1 -c "select version();"
-
-      - name: Ensure the migration ledger exists
-        if: ${{ inputs.dry_run != true }}
-        env:
-          DB_URL: ${{ env.DB_URL }}
-        run: |
-          set -e
-          psql "$DB_URL" -v ON_ERROR_STOP=1 <<'SQL'
-          create table if not exists public.schema_migrations (
-            filename text primary key,
-            checksum text not null,
-            applied_at timestamptz not null default now(),
-            applied_by text not null default current_user
-          );
-          alter table public.schema_migrations enable row level security;
-          revoke all on public.schema_migrations from anon, authenticated;
-          comment on table public.schema_migrations is
-            'Ledger of applied SQL migrations; written only by the deploy workflow.';
-          SQL
-
-      - name: Select the migrations to apply
-        if: ${{ inputs.dry_run != true }}
-        env:
-          DB_URL: ${{ env.DB_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
           MODE: ${{ inputs.mode }}
           FILES: ${{ inputs.files }}
-          # On a push, compare against the commit before the batch so a
-          # multi-commit push still selects every changed migration.
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONTINUE: ${{ inputs.continue_on_error }}
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "$MODE" = "files" ]; then
-            printf '%s\n' $FILES > /tmp/selected.txt
-            echo "Selected from the files input:"
-            cat /tmp/selected.txt
+          args=()
+          if [ "${DRY_RUN:-}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${CONTINUE:-}" = "true" ]; then args+=(--continue-on-error); fi
+
+          if [ "${MODE:-}" = "files" ]; then
+            python3 tools/apply_migrations.py --files $FILES ${args[@]+"${args[@]}"}
             exit 0
           fi
 
-          if [ "$MODE" = "all" ]; then
-            ls supabase/migrations/*.sql | sort > /tmp/candidates.txt
-            echo "Candidates: every migration in the repo."
+          if [ -n "${MODE:-}" ]; then
+            python3 tools/apply_migrations.py --all ${args[@]+"${args[@]}"}
+            exit 0
+          fi
+
+          # Push trigger: apply only the migrations this push changed. A new
+          # branch has no `before` commit, so fall back to the root commit.
+          if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
           else
-            # Push trigger. A brand-new branch has no `before` commit.
-            if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
-               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-              base="$BEFORE"
-            else
-              base=$(git rev-list --max-parents=0 HEAD | head -1)
-            fi
-            git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'supabase/migrations/*.sql' \
-              | sort > /tmp/candidates.txt
-            echo "Candidates: migrations changed between ${base:0:8} and HEAD."
+            base=$(git rev-list --max-parents=0 HEAD | head -1)
           fi
-
-          if [ ! -s /tmp/candidates.txt ]; then
-            echo "No migrations to apply."
-            : > /tmp/selected.txt
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'supabase/migrations/*.sql' | sort)
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "This push changed no migrations."
             exit 0
           fi
-
-          # Skip anything already recorded. The checksum is what makes a re-run
-          # safe: a file edited after being applied is reported instead of
-          # silently ignored, because a changed migration needs a human.
-          # -A with two columns separates them with |, so split on that.
-          psql "$DB_URL" -v ON_ERROR_STOP=1 -tA \
-            -c "select filename || '|' || checksum from public.schema_migrations" > /tmp/applied.txt
-
-          : > /tmp/selected.txt
-          while read -r f; do
-            [ -n "$f" ] || continue
-            sum=$(sha256sum "$f" | cut -d' ' -f1)
-            recorded=$(awk -F'|' -v k="$f" '$1==k {print $2}' /tmp/applied.txt)
-            if [ -z "$recorded" ]; then
-              echo "$f" >> /tmp/selected.txt
-            elif [ "$recorded" != "$sum" ]; then
-              echo "::warning::$f was applied before but has changed since (recorded ${recorded:0:12}, now ${sum:0:12}). Skipping; write a new migration instead of editing an applied one."
-            else
-              echo "Already applied: $f"
-            fi
-          done < /tmp/candidates.txt
-
-          echo "--- selected ---"
-          cat /tmp/selected.txt
-
-      - name: Apply migrations
-        if: ${{ inputs.dry_run != true }}
-        env:
-          DB_URL: ${{ env.DB_URL }}
-          CONTINUE: ${{ inputs.continue_on_error }}
-        run: |
-          set -euo pipefail
-          if [ ! -s /tmp/selected.txt ]; then
-            echo "Nothing to apply."
-            exit 0
-          fi
-          failed=0
-          while read -r f; do
-            [ -n "$f" ] || continue
-            sum=$(sha256sum "$f" | cut -d' ' -f1)
-            echo "::group::Applying $f"
-            # One transaction per file: a failing migration leaves no partial
-            # schema behind, and the ledger row is written by the same
-            # transaction, so the two can never disagree.
-            #
-            # The file is fed on stdin after a generated header rather than with
-            # psql's \i, because \i does not expand :variables and a path is
-            # untrusted input.
-            if {
-              echo "begin;"
-              cat "$f"
-              echo ";"
-              printf "insert into public.schema_migrations (filename, checksum)\nvalues (%s, %s)\non conflict (filename) do update\n  set checksum = excluded.checksum, applied_at = now();\n" \
-                "$(printf "'%s'" "${f//\'/\'\'}")" "$(printf "'%s'" "$sum")"
-              echo "commit;"
-            } | psql "$DB_URL" -v ON_ERROR_STOP=1; then
-              echo "Applied $f"
-            else
-              # A backlog of migrations written before this ledger existed can
-              # reference schema that later files create, so a one-off run needs
-              # to keep going. Anything applied stays applied; the rest is
-              # reported so it can be reordered into a new migration.
-              if [ "$CONTINUE" = "true" ]; then
-                echo "::warning::FAILED $f - continuing (continue_on_error is on)"
-                echo "$f" >> /tmp/failed.txt
-                failed=1
-              else
-                echo "::error::FAILED $f - stopping. Set continue_on_error to apply the rest of the backlog."
-                exit 1
-              fi
-            fi
-            echo "::endgroup::"
-          done < /tmp/selected.txt
-
-          if [ -s /tmp/failed.txt ]; then
-            echo "::warning::These migrations did not apply and are still unrecorded:"
-            cat /tmp/failed.txt
-          fi
-          echo "Selected migrations processed."
+          echo "Changed in this push: ${changed[*]}"
+          python3 tools/apply_migrations.py --files "${changed[@]}" ${args[@]+"${args[@]}"}
 
       - name: Summary
         run: |
@@ -341,11 +146,5 @@ jobs:
             echo "- Trigger: \`${{ github.event_name }}\`"
             echo "- Mode: \`${{ inputs.mode || 'push' }}\`"
             echo "- Dry run: \`${{ inputs.dry_run }}\`"
-            echo ""
-            if [ -s /tmp/selected.txt ]; then
-              echo "Applied:"
-              sed 's/^/- `/' /tmp/selected.txt | sed 's/$/`/'
-            else
-              echo "No migrations were applied."
-            fi
+            echo "- Credential: Management API token, no database password."
           } >> "$GITHUB_STEP_SUMMARY"
