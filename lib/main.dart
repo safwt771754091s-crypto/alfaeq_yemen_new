@@ -512,10 +512,11 @@ class _StoreCatalogCard extends StatelessWidget {
             builder: (context, snapshot) {
               if (snapshot.connectionState == ConnectionState.waiting) return const LinearProgressIndicator();
               if (snapshot.hasError) return Text('تعذر تحميل الأصناف: ${snapshot.error}');
-              final products = (snapshot.data ?? const <Map<String, dynamic>>[])
-                  .where((row) => (row['status'] ?? 'active') == 'active')
-                  .map((row) => CatalogDocument.fromSupabase(Map<String, dynamic>.from(row)))
-                  .toList();
+              final products = CatalogService.withImagesFirst(
+                (snapshot.data ?? const <Map<String, dynamic>>[])
+                    .where((row) => (row['status'] ?? 'active') == 'active')
+                    .map((row) => CatalogDocument.fromSupabase(Map<String, dynamic>.from(row))),
+              );
               if (products.isEmpty) {
                 return const Padding(
                   padding: EdgeInsets.all(8),

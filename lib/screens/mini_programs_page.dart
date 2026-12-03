@@ -539,11 +539,11 @@ class _MiniProgramPageState extends State<MiniProgramPage> {
                 final total = page?.total ?? products.length;
                 if (_query.isNotEmpty) {
                   final q = _query.trim().toLowerCase();
-                  products = products.where((p) {
+                  products = CatalogService.withImagesFirst(products.where((p) {
                     final name = (p.data['name'] ?? '').toString().toLowerCase();
                     final barcode = (p.data['metadata'] is Map ? (p.data['metadata'] as Map)['barcode'] : null)?.toString().toLowerCase() ?? '';
                     return name.contains(q) || barcode.contains(q);
-                  }).toList();
+                  }));
                 }
                 if (products.isEmpty) {
                   return const Text('لا توجد أصناف نشطة في هذا البرنامج بعد.', style: TextStyle(color: Colors.black54));

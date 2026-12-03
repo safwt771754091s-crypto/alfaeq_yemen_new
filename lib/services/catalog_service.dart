@@ -85,7 +85,9 @@ class CatalogService {
         if (sectionId != null && sectionId.isNotEmpty) query = query.eq('section_id', sectionId);
         if (inStockOnly) query = query.gt('stock_base', 0);
         final rows = await query.order('name').limit(limit);
-        return rows.map((row) => CatalogDocument.fromSupabase(Map<String, dynamic>.from(row))).toList();
+        return withImagesFirst(
+          rows.map((row) => CatalogDocument.fromSupabase(Map<String, dynamic>.from(row))),
+        );
       },
       ttl: QueryCache.contentTtl,
     );
@@ -106,6 +108,34 @@ class CatalogService {
 
   /// Exposed so a test can assert the projection stays in sync with the UI.
   static List<String> get productColumnsForTest => _productColumns.split(',');
+
+  /// True when the row carries a usable photo URL.
+  ///
+  /// The import pipeline writes `'null'` and whitespace into `image_url` often
+  /// enough that a bare emptiness check would still count those as photos.
+  static bool hasImage(Map<String, dynamic> data) {
+    final url = (data['image_url'] ?? data['imageUrl'] ?? data['image'] ?? '')
+        .toString()
+        .trim();
+    if (url.isEmpty) return false;
+    final lower = url.toLowerCase();
+    return lower != 'null' && lower != 'undefined';
+  }
+
+  /// Products with a photo first, products without one last.
+  ///
+  /// PostgREST cannot express this as an `order` without a `nullsfirst` flag
+  /// that older deployments reject, so the grouping happens here. The sort is
+  /// stable, so the name order coming from the server survives inside each
+  /// group and the catalogue does not reshuffle between visits.
+  static List<CatalogDocument> withImagesFirst(Iterable<CatalogDocument> items) {
+    final withPhoto = <CatalogDocument>[];
+    final withoutPhoto = <CatalogDocument>[];
+    for (final item in items) {
+      (hasImage(item.data) ? withPhoto : withoutPhoto).add(item);
+    }
+    return [...withPhoto, ...withoutPhoto];
+  }
 
   /// Fetches every matching active product by walking 1000-row pages, and
   /// reports the true server-side total so the UI can show progress.
@@ -142,7 +172,9 @@ class CatalogService {
     final offsets = <int>[
       for (var offset = size; offset < total; offset += size) offset,
     ];
-    if (offsets.isEmpty) return CatalogPage(items: items, total: total);
+    if (offsets.isEmpty) {
+      return CatalogPage(items: withImagesFirst(items), total: total);
+    }
 
     final pages = await Future.wait(
       offsets.map((offset) => build().order('name').range(offset, offset + size - 1)),
@@ -153,7 +185,7 @@ class CatalogService {
       onProgress?.call(items.length, total);
     }
 
-    return CatalogPage(items: items, total: total);
+    return CatalogPage(items: withImagesFirst(items), total: total);
   }
 
   Future<List<CatalogDocument>> approvedStores(String sectionId, {int limit = 30}) async {
