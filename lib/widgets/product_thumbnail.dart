@@ -119,6 +119,10 @@ class ProductImage extends StatelessWidget {
       borderRadius: borderRadius,
     );
     if (imageUrl.trim().isEmpty) return placeholder;
+    // A row can carry the literal string 'null' from a bad import; rendering it
+    // would spend a request on a guaranteed 404 and flash the placeholder.
+    final lower = imageUrl.trim().toLowerCase();
+    if (lower == 'null' || lower == 'undefined') return placeholder;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(borderRadius),
