@@ -28,9 +28,14 @@ owner action because they live in the Supabase dashboard.
 
 ### Open (owner action, no agent credentials)
 1. Email confirmation is **disabled** — signup returns an already-confirmed user.
-   NOT switched on: `smtp_host` is unset and the project only has `onboarding@resend.dev`
-   (test sender, delivers solely to the account owner). Enabling autoconfirm=off now would
-   block every real signup. Needs a verified Resend domain + SMTP configured first.
+   Attempted fix 2026-12-03 and REVERTED. SMTP is now configured
+   (`smtp.resend.com:465`, user `resend`, rate_limit_email_sent 30), but the Resend
+   account has **no verified domain**, so it only accepts mail addressed to the account
+   owner. With `mailer_autoconfirm=false`, every signup died with
+   `500 unexpected_failure: Error sending confirmation email`. Rolled back to
+   `mailer_autoconfirm=true` and re-verified that signup works (200 + session).
+   BLOCKER: verify a domain at resend.com/domains, set `smtp_admin_email` to an address
+   on it, then flip autoconfirm off. Do not flip it before mail delivery is proven.
 2. ~~Server-side password minimum is still 6~~ **FIXED 2026-12-03**: `password_min_length`
    is now 8 on production (`PATCH /v1/projects/{ref}/config/auth`; the field is
    `password_min_length`, NOT `minimum_password_length` — the latter is silently ignored
