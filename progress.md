@@ -28,7 +28,15 @@ owner action because they live in the Supabase dashboard.
 
 ### Open (owner action, no agent credentials)
 1. Email confirmation is **disabled** — signup returns an already-confirmed user.
-2. Server-side password minimum is still 6; the client fix does not bind the API.
+   NOT switched on: `smtp_host` is unset and the project only has `onboarding@resend.dev`
+   (test sender, delivers solely to the account owner). Enabling autoconfirm=off now would
+   block every real signup. Needs a verified Resend domain + SMTP configured first.
+2. ~~Server-side password minimum is still 6~~ **FIXED 2026-12-03**: `password_min_length`
+   is now 8 on production (`PATCH /v1/projects/{ref}/config/auth`; the field is
+   `password_min_length`, NOT `minimum_password_length` — the latter is silently ignored
+   and still returns 200). Verified live: a 6-character signup now returns
+   `422 weak_password`, an 8-character one returns 200. 16 leftover probe accounts
+   (`@example.invalid`, `@example.com`) deleted; 10 real users untouched.
 3. `public.categories` does not exist on production (`PGRST205`); no client code calls it, so this is dead schema drift, not a live bug.
 
 ### Evidence
