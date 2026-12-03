@@ -1415,3 +1415,50 @@ main; `Supabase Preview` is skipped on this project.
 
 Post-merge live state: 11 users / 11 auth / 11 wallets, 0 orphans, 0 leaked wallets, owner
 intact, both triggers attached.
+
+## Automation was dead for two months — root cause and fix (2026-12-03)
+
+The event pipeline delivered nothing since 2026-10-04. `automation_event_inbox` held 7642
+failed rows and 32 processed; `automation_events` held 266 pending and 5 stuck processing.
+
+Root cause: the only consumer of every event was the single row in `automation_endpoints`
+(id='n8n'), `https://alffaq.app.n8n.cloud/webhook/alfaeq-events`. That host returns 404 for
+the whole domain — the n8n instance no longer exists. `automation-worker` forwarded each event
+there, got 404, retried with exponential backoff, and marked it failed at attempt 10. The
+worker itself was healthy and deployed (it answers 200); only its destination was dead.
+
+Business data was never lost. Order, inventory and wallet writes happen in their own
+transactions, and notifications are created by database triggers, so the failures were lost
+automation side effects, not lost orders.
+
+Deleting the endpoint row would have made it worse: `automation_event_inbox_worker_dispatch`
+reads its `shared_secret` to authenticate the pg_net call, so the worker would never be
+invoked again.
+
+Fix, in `supabase/functions/automation-worker`:
+
+- A built-in action runs per event type, so the work no longer depends on an external host.
+  `order.*` and `wallet_ledger.*` write an `audit_logs` entry; `product.*` reads the row and
+  flags unusable ones (`missing_name`, `invalid_price`, `invalid_stock`, `missing_store`) into
+  `products.metadata.automation_issues`; `chat.*` and `store.*` resolve their target.
+- The external endpoint is probed once per invocation instead of once per event, and a
+  failure there no longer fails the event. Both the inbox and the legacy queue follow this.
+- Payload ids are read by walking the nesting, because events arrive flat, as
+  `{data:{table,record}}`, and double-wrapped as `{data:{data:{record}}}`. A product row's key
+  is `id`, not `product_id`.
+
+`20261203020000_automation_builtin_actions_v1.sql` adds `action` / `action_result` to both
+tables, releases the 7642 failed rows back to `received` with `attempts = 0` (they were pinned
+at the cap of 10), recovers rows stuck in `processing`, and indexes the claim query.
+
+Verified on production: the queue drains with `failed: 0` throughout; `automation_events` went
+1018 processed / 0 pending; the inbox is draining. A deliberately enqueued event for
+`super-160100322-658` (price 0.00) came back flagged `invalid_price`, which proves the handler
+reads and writes real rows rather than reporting success blindly.
+
+Known gap, not fixed here: nothing consumes `product.*` at 4400 events per import run, so a
+bulk import still queues thousands of rows. Either the importer should batch its events or the
+handler should coalesce by product id.
+
+Separately found: 8 products in the live catalogue have `price = 0.00`, which blocks checkout
+for them. The new handler flags them; the prices need a human decision.
