@@ -44,7 +44,7 @@ class _ResetPasswordPageState extends State<ResetPasswordPage> {
       final text = msg.contains('same_password')
           ? 'كلمة المرور الجديدة مطابقة للحالية. اختر كلمة مرور مختلفة.'
           : msg.contains('weak_password')
-              ? 'كلمة المرور ضعيفة. استخدم 6 أحرف أو أكثر.'
+              ? 'كلمة المرور ضعيفة. استخدم 8 أحرف أو أكثر.'
               : 'تعذر تحديث كلمة المرور: $msg';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
     } finally {
@@ -89,7 +89,7 @@ class _ResetPasswordPageState extends State<ResetPasswordPage> {
                         ),
                       ),
                       validator: (v) =>
-                          (v == null || v.length < 6) ? 'كلمة المرور 6 أحرف على الأقل.' : null,
+                          (v == null || v.length < 8) ? 'كلمة المرور 8 أحرف على الأقل.' : null,
                     ),
                     const SizedBox(height: 12),
                     TextFormField(

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/app_sections.dart';
+import '../core/safe_launch.dart';
 import '../services/currency_service.dart';
 import '../widgets/product_thumbnail.dart';
 import '../services/catalog_service.dart';
@@ -272,14 +273,11 @@ class _SearchPageState extends State<SearchPage> {
           _snack('تعذر الانضمام للمجموعة: $e');
         }
       case SmartScanKind.url:
-        final url = result.url;
-        if (url != null) {
-          final uri = Uri.tryParse(url);
-          if (uri != null && await canLaunchUrl(uri)) {
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
-          } else if (mounted) {
-            _snack('تعذر فتح الرابط.');
-          }
+        final uri = safeLaunchUri(result.url);
+        if (uri != null && await canLaunchUrl(uri)) {
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } else if (mounted) {
+          _snack('تعذر فتح الرابط.');
         }
       case SmartScanKind.search:
         _controller.text = value;

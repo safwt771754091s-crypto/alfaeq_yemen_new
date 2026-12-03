@@ -177,8 +177,8 @@ class _AccountCenterPageState extends State<AccountCenterPage> {
       ),
     );
     if (saved != true) return;
-    if (next.text.length < 6) {
-      _toast('كلمة المرور الجديدة 6 أحرف على الأقل.');
+    if (next.text.length < 8) {
+      _toast('كلمة المرور الجديدة 8 أحرف على الأقل.');
       return;
     }
     if (next.text != confirm.text) {

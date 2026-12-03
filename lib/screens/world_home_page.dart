@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../core/app_sections.dart';
 import '../core/money.dart';
+import '../core/safe_launch.dart';
 import '../services/catalog_service.dart';
 import '../services/currency_service.dart';
 import '../services/order_service.dart';
@@ -887,10 +888,8 @@ class _PublicUpdatesSectionState extends State<_PublicUpdatesSection> {
               title: Text(item.data['title']?.toString() ?? 'تحديث جديد', style: const TextStyle(fontWeight: FontWeight.w900)),
               subtitle: Text(item.data['summary']?.toString() ?? '', maxLines: 2, overflow: TextOverflow.ellipsis),
               onTap: () async {
-                final url = item.data['cta_url']?.toString() ?? '';
-                if (url.isEmpty) return;
-                final uri = Uri.tryParse(url);
-                if (uri == null || !uri.hasScheme) return;
+                final uri = safeLaunchUri(item.data['cta_url']?.toString());
+                if (uri == null) return;
                 final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
                 if (!ok && context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
