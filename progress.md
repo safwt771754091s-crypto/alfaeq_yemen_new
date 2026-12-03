@@ -1492,3 +1492,68 @@ These are the gaps that matter more than the automation bug I just fixed:
   coalesce per product id and keep only the latest event.
 
 Next feature should be one of those three, in that order.
+
+## The migration pipeline was dead too (2026-12-03, `e6537a0a`)
+
+While answering "which link is blocking the deploy", the honest answer was not
+a URL at all: it was the credential in `apply-migrations.yml`.
+
+```
+Apply Migrations   2026-12-03T20:32   failure
+  step 6 "Resolve the connection string"
+  aws-0-ap-northeast-1.pooler.supabase.com:5432 -> FATAL: password authentication failed
+  aws-1-ap-northeast-1.pooler.supabase.com:5432 -> FATAL: (ENOTFOUND) tenant/user not found
+  db.<ref>.supabase.co:5432                     -> no IPv6 route on the runner
+  ::error::No candidate host accepted the password
+```
+
+The first host said `password authentication failed`, which means the host and
+the user both exist and only the secret is wrong. The loop then tried two more
+hosts and printed a generic message that pointed at the region instead. That
+wording cost time, so it now names the wrong password as the cause.
+
+Two separate problems were hiding behind that one failure:
+
+1. **The password in `SUPABASE_DB_URL` is wrong.** Nothing in the repo can fix
+   that; it needs a reset in the Supabase dashboard.
+2. **The ledger was 2 rows against 138 migration files.** `mode: all` would have
+   replayed 136 migrations against a live database.
+
+The second one is the dangerous one, and it turned out to be harmless: the
+schema is already current. Verified in production — 83 public tables, 74
+private functions, `automation_event_inbox_claim_idx`, and
+`handle_new_user_profile` / `handle_deleted_user_profile` all present. Only the
+bookkeeping was missing, so the ledger was backfilled to 138 rows and a re-run
+is a no-op.
+
+### The fix: stop needing the password
+
+`SUPABASE_ACCESS_TOKEN` already works — `deploy-functions.yml` has been green
+with it. It can also run SQL, so the workflow now calls
+`tools/apply_migrations.py` and never touches the database password.
+
+The script keeps the guarantees the old workflow had:
+
+- one transaction per file **with its ledger row**, so a failure leaves neither
+  partial schema nor a recorded success;
+- a file edited after being applied is reported, not silently skipped;
+- `--dry-run` selects without applying.
+
+### Evidence
+
+Tested against production, not just locally:
+
+| test | result |
+| --- | --- |
+| `--all --dry-run` | 138 already applied, 0 selected |
+| probe migration | table created, ledger row written |
+| probe that fails mid-file | table absent, no ledger row (rollback held) |
+| cleanup | probe table dropped, ledger back to 138 |
+| CI `workflow_dispatch` | `Management API reachable`, `No migrations to apply` |
+
+The last row matters: the new path ran inside GitHub Actions against the real
+project, so this is not a local-only result.
+
+Remaining action for the owner: `SUPABASE_DB_URL` can be deleted. It is unused
+and holds a rejected password.
+
