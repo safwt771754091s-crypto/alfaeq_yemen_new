@@ -177,12 +177,16 @@ jobs:
             esac
           done
 
-          if [ "$wrong_password" -gt 0 ] && [ "$tenant_missing" -eq 0 ]; then
-            echo "::error::The database host is reachable but rejected the password. SUPABASE_DB_URL holds the wrong database password. Reset it in Supabase -> Project Settings -> Database -> Reset database password, then update the secret with the new value."
-          elif [ "$tenant_missing" -gt 0 ] && [ "$wrong_password" -eq 0 ]; then
+          if [ "$wrong_password" -gt 0 ]; then
+            # One host answered "password authentication failed", which means the
+            # host exists, the user exists, and only the password is rejected.
+            # A second host returning ENOTFOUND says nothing against that, so the
+            # password answer wins.
+            echo "::error::The database host is reachable and the user exists, but the password was rejected. SUPABASE_DB_URL holds the wrong database password. Reset it in Supabase -> Project Settings -> Database -> Reset database password, then update the secret with the new value."
+          elif [ "$tenant_missing" -gt 0 ]; then
             echo "::error::No host knows this project ref, so the pooler region is wrong. Copy the full URI from Supabase -> Project Settings -> Database -> Connection string -> URI."
           else
-            echo "::error::Neither a password nor a host was accepted. Paste the full postgresql:// URI from Supabase -> Project Settings -> Database -> Connection string -> URI instead of a bare password."
+            echo "::error::No host was reachable at all. Paste the full postgresql:// URI from Supabase -> Project Settings -> Database -> Connection string -> URI instead of a bare password."
           fi
           exit 1
 
