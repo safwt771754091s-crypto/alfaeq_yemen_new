@@ -1407,3 +1407,11 @@ Both functions keep `security definer`, `set search_path = ''`, and their existi
 
 No Dart file changed, so the Flutter checkpoint is unaffected; Flutter is not installed in
 this sandbox, so `flutter analyze` / `flutter test` were not run here.
+
+Merged as PR #279 (squash `41b9f35e`) after all six applicable checks passed:
+`analyze-and-test` (x2), `build-web`, `build-android-debug`, `static-security`,
+`contract-and-supply-chain`. `web-smoke` / `deploy-web` skip on PRs by design and run on
+main; `Supabase Preview` is skipped on this project.
+
+Post-merge live state: 11 users / 11 auth / 11 wallets, 0 orphans, 0 leaked wallets, owner
+intact, both triggers attached.
