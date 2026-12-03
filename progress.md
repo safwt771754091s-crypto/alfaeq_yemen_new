@@ -34,8 +34,16 @@ owner action because they live in the Supabase dashboard.
    owner. With `mailer_autoconfirm=false`, every signup died with
    `500 unexpected_failure: Error sending confirmation email`. Rolled back to
    `mailer_autoconfirm=true` and re-verified that signup works (200 + session).
-   BLOCKER: verify a domain at resend.com/domains, set `smtp_admin_email` to an address
-   on it, then flip autoconfirm off. Do not flip it before mail delivery is proven.
+   RESOLVED 2026-12-03: confirmation is now ON (`mailer_autoconfirm=false`) using the
+   Supabase built-in mailer — no Resend, no custom SMTP (`smtp_host=None`). The owner
+   confirmed four verification emails actually arrived, so delivery is proven end to end.
+   Known ceiling: the built-in mailer caps at `rate_limit_email_sent=2` per hour and
+   Supabase refuses to raise it without custom SMTP (`401 Custom SMTP required`). That is
+   ~2 new signups/hour. Fine for an early launch; a custom SMTP on the owner's
+   `alfaeq.com` (registered, expires 2029) is required to scale.
+   LESSON: probe with ONE real deliverable address. Fake addresses
+   (`@example.invalid`, `+alias`) bounced, tripped a Supabase bounce warning, and
+   exhausted the rate limit, which blocked verification for hours.
 2. ~~Server-side password minimum is still 6~~ **FIXED 2026-12-03**: `password_min_length`
    is now 8 on production (`PATCH /v1/projects/{ref}/config/auth`; the field is
    `password_min_length`, NOT `minimum_password_length` — the latter is silently ignored
