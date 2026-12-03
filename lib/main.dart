@@ -17,6 +17,7 @@ import 'services/currency_service.dart';
 import 'services/push_service.dart';
 import 'services/supabase_service.dart';
 import 'services/catalog_service.dart';
+import 'widgets/product_thumbnail.dart';
 
 import 'core/product_units.dart';
 
@@ -539,19 +540,11 @@ class _StoreCatalogCard extends StatelessWidget {
                       leading: Builder(
                         builder: (context) {
                           final imageUrl = (p['image_url'] ?? p['imageUrl'] ?? p['image'] ?? '').toString();
-                          if (imageUrl.isEmpty) {
-                            return CircleAvatar(child: Icon(stockBase > 0 ? Icons.inventory_2_outlined : Icons.remove_shopping_cart_outlined));
-                          }
-                          return ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: Image.network(
-                              imageUrl,
-                              cacheWidth: 162,
-                              width: 54,
-                              height: 54,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => CircleAvatar(child: Icon(stockBase > 0 ? Icons.inventory_2_outlined : Icons.remove_shopping_cart_outlined)),
-                            ),
+                          return ProductImage(
+                            imageUrl: imageUrl,
+                            name: '${p['name'] ?? ''}',
+                            size: 54,
+                            cacheWidth: 162,
                           );
                         },
                       ),

@@ -57,7 +57,18 @@ Deno.serve(async(req)=>{
   if(action==="automation_status"){
     const {data:inbox}=await admin.from("automation_event_inbox").select("id,status,event_type,attempts,received_at,processed_at,last_error").order("received_at",{ascending:false}).limit(20);
     const {data:legacy}=await admin.from("automation_events").select("id,status,event_type,attempts,created_at,last_error").order("id",{ascending:false}).limit(20);
-    return json({ok:true,inbox:inbox??[],legacy:legacy??[]});
+    const {data:endpoint}=await admin.from("automation_endpoints").select("enabled").eq("id","n8n").maybeSingle();
+    return json({ok:true,enabled:endpoint?.enabled===true,inbox:inbox??[],legacy:legacy??[]});
+  }
+  if(action==="set_automation_enabled"){
+    // Turning the endpoint off is what makes the app run without n8n: the
+    // database trigger short-circuits and nothing is queued or posted.
+    const enabled=body.enabled===true;
+    const {data,error}=await admin.from("automation_endpoints")
+      .update({enabled,updated_at:new Date().toISOString()}).eq("id","n8n").select("id,enabled").maybeSingle();
+    if(error)throw new Error("automation_endpoint_update_failed: "+error.message);
+    if(!data)throw new Error("automation_endpoint_missing");
+    return json({ok:true,endpoint:data});
   }
   if(action==="run_automation_worker"){
     const {data:endpoint,error:endpointError}=await admin.from("automation_endpoints").select("shared_secret,enabled").eq("id","n8n").maybeSingle();
@@ -65,7 +76,9 @@ Deno.serve(async(req)=>{
     if(!endpoint?.enabled||!endpoint.shared_secret)throw new Error("automation_worker_not_configured");
     const r=await fetch(URL+"/functions/v1/automation-worker",{method:"POST",headers:{"content-type":"application/json","x-alfaeq-worker-secret":endpoint.shared_secret},body:JSON.stringify({limit:1,includeLegacy:false})});
     const text=await r.text(); let data:any={}; try{data=JSON.parse(text)}catch{data={raw:text}};
-    return json({ok:r.ok,status:r.status,worker:data},r.ok?202:500);
+    // A 2xx with ok:false (or an error body) is a failed run, not an accepted one.
+    const workerOk=r.ok&&data?.ok===true;
+    return json({ok:workerOk,status:r.status,worker:data},workerOk?202:500);
   }
   if(action==="status"){
     const {data:runs,error}=await admin.from("ai_agent_runs").select("id,task_id,agent_id,provider,status,external_run_id,repository,branch,conversation_id,error,result,created_at,updated_at").order("created_at",{ascending:false}).limit(20);

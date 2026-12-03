@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../core/app_sections.dart';
 import '../services/currency_service.dart';
+import '../widgets/product_thumbnail.dart';
 import '../services/catalog_service.dart';
 import '../services/group_join_service.dart';
 import '../services/smart_scan_service.dart';
@@ -588,9 +589,13 @@ class _ProductResultCard extends StatelessWidget {
           Expanded(
             child: ClipRRect(
               borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
-              child: imageUrl.isEmpty
-                  ? Container(color: const Color(0xFFF1F6FF), child: const Icon(Icons.inventory_2_outlined, color: _blue, size: 34))
-                  : Image.network(imageUrl, cacheWidth: 480, fit: BoxFit.cover, errorBuilder: (_, __, ___) => Container(color: const Color(0xFFF1F6FF), child: const Icon(Icons.broken_image_outlined))),
+              child: ProductImage(
+                imageUrl: imageUrl,
+                name: p['name']?.toString() ?? '',
+                size: null,
+                cacheWidth: 480,
+                borderRadius: 0,
+              ),
             ),
           ),
           Padding(

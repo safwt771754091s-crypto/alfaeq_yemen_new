@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/product_units.dart';
 import '../services/catalog_service.dart';
 import '../services/currency_service.dart';
+import '../widgets/product_thumbnail.dart';
 import '../services/review_service.dart';
 import '../services/supabase_service.dart';
 import 'cart_page.dart';
@@ -156,9 +157,13 @@ class _ProductDetailPageState extends State<ProductDetailPage> {
           children: [
             AspectRatio(
               aspectRatio: 1.1,
-              child: _imageUrl.isEmpty
-                  ? Container(color: const Color(0xFFF1F6FF), child: const Icon(Icons.inventory_2_outlined, color: _blue, size: 72))
-                  : Image.network(_imageUrl, cacheWidth: 1200, fit: BoxFit.cover, errorBuilder: (_, __, ___) => Container(color: const Color(0xFFF1F6FF), child: const Icon(Icons.broken_image_outlined, color: _blue, size: 72))),
+              child: ProductImage(
+                imageUrl: _imageUrl,
+                name: _name,
+                size: null,
+                cacheWidth: 1200,
+                borderRadius: 0,
+              ),
             ),
             Padding(
               padding: const EdgeInsets.all(16),
