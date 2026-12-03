@@ -70,10 +70,24 @@ jobs:
           # only used when it really is one. Otherwise the key is read from the
           # Management API with the token that already works, which keeps this
           # job independent of the broken secret.
-          case "${STORED:-}" in
-            eyJ*|sb_secret_*) KEY="$STORED" ;;
-            *) KEY="" ;;
-          esac
+          # Shape is not enough: the stored secret is a valid *anon* JWT, which
+          # reads but cannot write. The role inside the token decides, so decode
+          # it instead of trusting the prefix.
+          KEY=""
+          if [ -n "${STORED:-}" ]; then
+            case "$STORED" in
+              eyJ*|sb_secret_*)
+                if [ "$(KEY_TO_INSPECT="$STORED" python3 tools/fetch_service_key.py)" = "service_role" ]; then
+                  KEY="$STORED"
+                else
+                  echo "::warning::SUPABASE_SERVICE_ROLE_KEY is a key but not a service_role one, so it cannot write. Falling back to the Management API."
+                fi
+                ;;
+              *)
+                echo "::warning::SUPABASE_SERVICE_ROLE_KEY is not a key; falling back to the Management API."
+                ;;
+            esac
+          fi
           if [ -z "$KEY" ]; then
             if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
               echo "::error::Neither SUPABASE_SERVICE_ROLE_KEY nor SUPABASE_ACCESS_TOKEN holds a usable credential. Add a Supabase personal access token (sbp_...) as SUPABASE_ACCESS_TOKEN."
@@ -91,13 +105,10 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Verify the service-role key can write to Storage
-        env:
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python3 tools/search_product_images.py --check-key
 
       - name: Find, match and link product images
         env:
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GOOGLE_CSE_CX: ${{ secrets.GOOGLE_CSE_CX }}
         run: |

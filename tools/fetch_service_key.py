@@ -16,6 +16,7 @@ Storage API with `Invalid Compact JWS`; both are tried only if the JWT is gone.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -25,9 +26,30 @@ import urllib.request
 DEFAULT_REF = "esvljorjykzgrpnrxnma"
 
 
+def jwt_role(token: str) -> str:
+    """Return the role a Supabase key acts as, or '' when it is not a key."""
+    token = (token or "").strip()
+    if token.startswith("sb_secret_"):
+        return "service_role"
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("role", "")
+    except Exception:
+        return ""
+
+
 def main() -> int:
     token = os.environ.get("SUPABASE_ACCESS_TOKEN", "").strip()
     ref = os.environ.get("SUPABASE_PROJECT_REF", "").strip() or DEFAULT_REF
+
+    # --role lets the workflow judge a stored secret without a second script:
+    # the prefix test alone passed a valid anon key, which reads but cannot write.
+    role_arg = os.environ.get("KEY_TO_INSPECT")
+    if role_arg is not None:
+        print(jwt_role(role_arg))
+        return 0
+
     if not token.startswith("sbp_"):
         print(
             "::error::SUPABASE_ACCESS_TOKEN is missing or is not a Supabase "
