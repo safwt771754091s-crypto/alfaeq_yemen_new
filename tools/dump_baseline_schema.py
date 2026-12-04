@@ -41,6 +41,10 @@ CREATE_RE = re.compile(
 IDENT_RE = re.compile(r"[a-z_][a-z0-9_]*")
 SEQ_RE = re.compile(r"nextval\('([^']+)'::regclass\)")
 
+# Access methods that ship with Postgres itself. Anything else comes from an
+# extension, whose availability a target environment may not offer.
+BUILTIN_AMS = {"btree", "hash", "gist", "gin", "spgist", "brin"}
+
 
 def project_ref(explicit: str | None) -> str:
     if explicit:
@@ -136,6 +140,7 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
         select c.relname as table_name,
                a.attname as column_name,
                format_type(a.atttypid, a.atttypmod) as data_type,
+               a.atttypid as type_oid,
                a.attnotnull as not_null,
                pg_get_expr(d.adbin, d.adrelid) as column_default,
                a.attidentity as identity_kind,
@@ -171,6 +176,24 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
         order by tablename, indexname
         """,
     )
+    # Extensions own types and index access methods; both must be installed
+    # before the DDL that references them can run.
+    ext_objects = run_query(
+        ref,
+        """
+        select 'am' as kind, am.amname as object_name, e.extname
+        from pg_am am
+        join pg_depend d on d.objid = am.oid and d.deptype = 'e'
+        join pg_extension e on e.oid = d.refobjid
+        union all
+        select 'type', t.typname, e.extname
+        from pg_type t
+        join pg_depend d on d.objid = t.oid and d.deptype = 'e'
+        join pg_extension e on e.oid = d.refobjid
+        """,
+    )
+    am_extension = {r["object_name"]: r["extname"] for r in ext_objects if r["kind"] == "am"}
+    type_extension = {r["object_name"]: r["extname"] for r in ext_objects if r["kind"] == "type"}
 
     covered = covered_tables()
     live = [t["name"] for t in tables if t["name"] not in SKIP_TABLES]
@@ -208,6 +231,30 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
         f"-- Uncovered tables captured: {len(missing)}",
         "",
     ]
+
+    # Extensions needed by the columns and indexes below.
+    needed_extensions = sorted(
+        {
+            *(type_extension[c["data_type"].replace('"', "")] for t in missing for c in by_table.get(t, [])
+              if c["data_type"].replace('"', "") in type_extension),
+            *(am_extension[m.group(1)] for t in missing for i in idx_by_table.get(t, [])
+              if (m := re.search(r"USING (\w+)", i["definition"])) and m.group(1) in am_extension),
+        }
+    )
+    if needed_extensions:
+        # A missing extension must not abort the whole migration: the tables are
+        # still usable, and only the objects that need the extension are lost.
+        out.append("-- Extensions used by these columns and indexes. A missing one is reported,")
+        out.append("-- not fatal, so the rest of the schema still applies.")
+        for ext in needed_extensions:
+            out.append(
+                "do $$ begin\n"
+                f"  create extension if not exists {ext};\n"
+                "exception when others then\n"
+                f"  raise notice 'extension {ext} unavailable: %', sqlerrm;\n"
+                "end $$;"
+            )
+        out.append("")
 
     # Serial columns default to nextval('...'), which fails on a fresh database
     # unless the sequence exists first.
@@ -252,11 +299,19 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
         out.append("")
 
     index_statements = []
+    skipped_indexes = []
     for table in missing:
         for idx in idx_by_table.get(table, []):
             if (table, idx["name"]) in constraint_indexes:
                 continue
             definition = idx["definition"]
+            used_am = re.search(r"USING (\w+)", definition)
+            if used_am and used_am.group(1) not in BUILTIN_AMS:
+                # An extension index needs the extension to be installable, which
+                # a stock Postgres (or a bare Supabase project) cannot guarantee.
+                # The index is recoverable; a failed migration is not.
+                skipped_indexes.append((idx["name"], used_am.group(1)))
+                continue
             if "CREATE UNIQUE INDEX" in definition:
                 definition = definition.replace("CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS", 1)
             else:
@@ -265,6 +320,11 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
     if index_statements:
         out.append("-- Indexes (constraint-backed indexes are omitted).")
         out.extend(index_statements)
+        out.append("")
+    if skipped_indexes:
+        out.append("-- Indexes that need a non-default access method, so they are left out")
+        out.append("-- here. Recreate them after installing the extension:")
+        out.extend(f"--   {name}  (access method: {am})" for name, am in skipped_indexes)
         out.append("")
 
     rls_statements = [f"alter table {relation(t)} enable row level security;" for t in missing if rls.get(t)]
