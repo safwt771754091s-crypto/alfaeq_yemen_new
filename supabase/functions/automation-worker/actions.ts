@@ -164,19 +164,31 @@ export function orderAction(eventType: string, data: unknown, eventId = ""): Ord
  * `data.data.record`, while the direct generators put it at the top. Both work
  * because the lookup walks layers, but the amount must never be guessed: a
  * missing amount is reported, not defaulted to 0.
+ *
+ * The fields read here are the columns `public.wallet_ledger` actually has
+ * (`wallet_uid`, `user_id`, `entry_type`, `amount`, `balance_after`,
+ * `reference_type`, `reference_id`, `idempotency_key`). There is no `currency`
+ * column, so none is reported.
  */
 export function ledgerAction(eventType: string, data: unknown): LedgerAction | null {
   if (eventType !== "wallet_ledger.created" && eventType !== "wallet.ledger_created") return null;
-  const ledgerUid = pick(data, "user_id", "uid", "wallet_uid");
+  const ledgerUid = pick(data, "wallet_uid", "user_id", "uid");
   if (!ledgerUid) return { action: "ledger.audit", result: { ok: true, skipped: "no_uid" } };
   const amount = pickNumber(data, "amount");
   if (amount === null) return { action: "ledger.audit", result: { ok: true, skipped: "no_amount", ledgerUid } };
-  const entryId = pick(data, "id", "entry_id") || null;
-  const entryType = pick(data, "entry_type") || null;
-  const currency = pick(data, "currency") || null;
   return {
     action: "ledger.audit",
-    result: { ok: true, ledgerUid, amount, entryId, entryType, currency },
+    result: {
+      ok: true,
+      ledgerUid,
+      amount,
+      entryId: pick(data, "id", "entry_id") || null,
+      entryType: pick(data, "entry_type") || null,
+      balanceAfter: pickNumber(data, "balance_after"),
+      referenceType: pick(data, "reference_type") || null,
+      referenceId: pick(data, "reference_id") || null,
+      idempotencyKey: pick(data, "idempotency_key") || null,
+    },
   };
 }
 

@@ -206,7 +206,10 @@ deepEqual("ledger: real nested payload yields the amount and uid", ledgerResult,
     amount: 1500.5,
     entryId: "9a1b2c3d-0000-4000-8000-000000000001",
     entryType: "credit",
-    currency: null,
+    balanceAfter: 2000.5,
+    referenceType: null,
+    referenceId: null,
+    idempotencyKey: "order:8f14:credit",
   },
 });
 
