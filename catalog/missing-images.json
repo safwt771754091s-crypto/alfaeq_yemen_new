@@ -440,16 +440,6 @@
   "status": "active"
  },
  {
-  "id": "super-3e45ae8cab9c",
-  "name": "حبة سوداء",
-  "price": 0.02,
-  "currency": "SAR",
-  "image": "",
-  "store_id": "store-super-alfaeq",
-  "section_id": "markets",
-  "status": "active"
- },
- {
   "id": "super-ff15760babfa",
   "name": "حبر ختامات 30مل ازرق",
   "price": 1.15,
@@ -1753,16 +1743,6 @@
   "id": "super-f6d1ba03de92",
   "name": "دست استيل مقاس 3.9لتر (KV2245)",
   "price": 33.33,
-  "currency": "SAR",
-  "image": "",
-  "store_id": "store-super-alfaeq",
-  "section_id": "markets",
-  "status": "active"
- },
- {
-  "id": "super-7e2f1574e2ee",
-  "name": "دسوت جرانيت 5قطع",
-  "price": 390.8,
   "currency": "SAR",
   "image": "",
   "store_id": "store-super-alfaeq",
