@@ -1620,3 +1620,55 @@ old `applied=0 missed=199` bug where a sweep went green having done nothing.
 Owner action: replace `SUPABASE_SERVICE_ROLE_KEY` with the `service_role` key
 from Project Settings -> API keys. Until then the fallback covers it, and the
 stored secret is only used when its role is really `service_role`.
+
+## 2026-10-03 — Phase 0 inspection: the migration chain cannot rebuild the database
+
+Read-only investigation. Nothing was changed in production.
+
+### Finding: replaying supabase/migrations from empty fails
+
+`supabase/migrations/20261204000000_baseline_core_schema_v1.sql` contains 35
+`create table` statements and nothing else: no `create schema private`, no
+functions, no policies. Replaying the chain over it applied 118 of 138
+migrations and failed 20. `tools/apply_migrations.py --all` would abort on the
+first failure, so the pipeline only works because production is already built.
+
+### Root cause: the chain assumes a database that already exists
+
+- Migration #1 (`20260922190300`) defines `public.assign_order_driver` as a
+  wrapper that calls `private.assign_order_driver`. The function it wraps is
+  first created in `20261004080000`, six weeks later. A fresh database fails on
+  migration #1.
+- `private.is_platform_staff()` is used from `20260925010000` but created in
+  `20260927011810`.
+- `current_user_uid()` is used by six migrations and created by none. It exists
+  in production only. It returns `text`, not `uuid`, so a `uuid` stand-in makes
+  every RLS predicate that calls it fail with `operator does not exist: text = uuid`.
+- `create_support_thread`, `adjust_product_inventory`, `rls_auto_enable` and
+  `wallet_credit` are referenced by later migrations and created by none.
+
+### Remaining failures after supplying those functions
+
+20 still fail. They split into environment gaps that a real Supabase project
+would satisfy (pgroonga, `storage.buckets`, `supabase_realtime` publication) and
+real defects:
+
+- `20261004101000_reviews_v1.sql` adds `reviews_rating_range` unconditionally;
+  the baseline already defines it guarded, so the two disagree.
+- Five migrations hit `cannot change return type of existing function`, because
+  the baseline snapshot captured functions with different return types than the
+  migrations declare.
+
+### Why this matters
+
+The database is the source of truth and has no reproducible build. Any recovery,
+any new environment, any region expansion stops here. This is the blocker behind
+the "Global" pillar, not a missing feature.
+
+### Not verified
+
+Production was not queried during this inspection: the sandbox
+`SUPABASE_ACCESS_TOKEN` returns `JWT could not be decoded` (expired). Every
+statement above comes from the migration files and from replaying them on
+PostgreSQL 16 in Docker.
+
