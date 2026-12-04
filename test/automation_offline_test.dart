@@ -41,8 +41,10 @@ void main() {
         reason: 'the enabled flag must gate the relay, not the whole handler');
     expect(source, contains('if (!relayUsable)'),
         reason: 'the external send must be the only thing the flag blocks');
-    expect(source, contains('return Response.json({ ok: true, processed: 0, state: "disabled" })'),
-        isFalse,
+    expect(
+        source,
+        isNot(contains(
+            'return Response.json({ ok: true, processed: 0, state: "disabled" })')),
         reason: 'reporting success with processed:0 was the bug this guards');
   });
 
