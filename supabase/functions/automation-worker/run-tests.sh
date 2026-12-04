@@ -14,4 +14,11 @@ for suite in actions.test.ts auth-parity.test.ts worker.test.ts; do
     failed=1
   fi
 done
+
+# Optional: prove the columns the worker writes exist in a real schema.
+if [ "${1:-}" != "" ]; then
+  echo
+  ./check-schema-contract.sh "$@"
+  [ $? -ne 0 ] && failed=1
+fi
 exit $failed

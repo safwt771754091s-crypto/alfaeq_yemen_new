@@ -1768,3 +1768,32 @@ No new dependency, no paid service, no schema change. Runtime imports are
 unchanged (`npm:@supabase/supabase-js@2`, the edge-runtime types). Tests need only
 Node >= 22 for type stripping. The function does less network work than before:
 one probe per invocation instead of one call per event.
+
+### Addendum: the schema half of the contract
+
+`worker.test.ts` uses an in-memory stand-in, which by construction accepts any
+column name, so it cannot prove the worker's SQL is valid. Two extra checks close
+that gap.
+
+`check-schema-contract.sh` (also run by `./run-tests.sh <container> <user>`)
+compares the columns the worker writes against `information_schema`:
+
+```
+ok    audit_logs insert          5/5 columns
+ok    inbox claim + result       8/8 columns
+ok    legacy queue result        6/6 columns
+```
+
+The statements the worker emits were then executed verbatim against the real
+schema, built from the production baseline plus the automation migrations:
+
+```
+order:  action='order.track'  orderId='order-live'  status='processed'
+audit:  action='automation.order.created'  order_id='order-live'
+ledger: action='ledger.audit' uid='user-live' amount=250.75 status='processed'
+audit:  target_uid='user-live' amount=250.75
+```
+
+Both `order.created` and `wallet_ledger.created` round-trip: the order id comes
+from `aggregateId`, the ledger uid and amount come from `data.data.record`, and
+both land in `audit_logs` with the fields the table actually has.
