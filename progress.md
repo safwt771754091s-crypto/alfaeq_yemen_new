@@ -1836,3 +1836,90 @@ contract-and-supply-chain   success
 ```
 
 PR: #284. Not merged, not deployed.
+
+## Phase 2 — review of PR #284, and the Deno checks that never ran
+
+Phase 2 was a review of the branch above, not new scope. Two things came out of it:
+one real defect, and one missing check.
+
+### `deno check` and `deno lint` had never run on this worker
+
+The repository had no Deno job at all, so "the worker type-checks" was an
+assumption, not a fact. Installed Deno 2.9.8 locally and ran both for real.
+
+```
+main   : 3 findings  (no-unversioned-import 1:8, no-explicit-any 248:19, 248:20)
+branch : 4 findings  (the 3 above + no-unused-vars `audit` at 92:15)
+```
+
+All four are fixed, so the new gate starts green rather than inheriting a
+baseline:
+
+- pin the jsr specifier: `jsr:@supabase/functions-js@2/edge-runtime.d.ts`
+- `const { audit: _audit, ...result }` — the binding is destructured away on purpose
+- type the legacy queue rows (`Array<Record<string, unknown>>`,
+  `{ message: string } | null`) instead of `any`
+- `handler` in the test is `((req: Request) => Promise<Response>) | undefined`
+
+`deno check` on all four files is clean and `deno lint` reports 0 problems.
+`.github/workflows/deno-checks.yml` now runs check, lint and the three suites on
+every PR touching the worker. CI run 47432399563 shows all 7 steps executing —
+not a skipped job.
+
+### The defect the review found: a retried event ran its action twice
+
+The claim stops two workers owning one row. It does not stop one worker running
+the same row twice. If the process dies after the `audit_logs` insert and before
+the status update, `reap_stale_automation_inbox()` hands the row back after 600s
+and the retry appends a second audit row for the same event.
+
+Proven on a real Postgres schema before changing anything:
+
+```
+claim (attempts=1, processing_at aged 11 min)
+-> audit insert
+-> reap_stale_automation_inbox(600) -> 1   (status back to 'received')
+-> claim again, audit insert again
+-> DUPLICATE audit rows for ord-dup = 2
+```
+
+Both audit paths now look up `details->>event_id` first and return
+`duplicate: true` instead of writing again. Order audit rows now carry `event_id`
+so the lookup can find them. The JSON path filter was verified on real Postgres
+(hit=1, miss=0), not only in the stub.
+
+The five new assertions were run against the pre-fix file to prove they are not
+vacuous:
+
+```
+OLD: FAILED 3 of 49  (found 2) (found 2) (no duplicate flag)
+NEW: PASS 49 assertions
+```
+
+Final branch state:
+
+```
+deno check                 clean
+deno lint                  0 problems
+worker.test.ts             PASS 49 assertions
+actions.test.ts            PASS 47 assertions
+auth-parity.test.ts        PASS 9 cases identical, 0 widened
+automation-worker (CI)     success
+analyze-and-test           success
+build-web                  success
+build-android-debug        success
+static-security            success
+contract-and-supply-chain  success
+```
+
+### `feat/automation-priority-drain` (#280) must not be rebased yet
+
+Checked rather than assumed: #280 is based on `36c7d106`, the same commit as
+`main`, so it still carries the pre-fix worker — `if (!endpoint?.enabled) return`
+at line 18 (the defect this branch fixes) and no `aggregateId` handling. A trial
+rebase onto this branch conflicted in exactly those two hunks. Rebasing it now
+would reintroduce the gate and lose the order-id fix. It should be rebased after
+this merges, keeping only `claim_automation_inbox_events` and the `SKIP LOCKED`
+call site.
+
+PR #284 remains open, not merged, not deployed.
