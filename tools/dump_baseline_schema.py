@@ -74,6 +74,30 @@ def run_query(ref: str, sql: str) -> list[dict]:
         sys.exit(f"Management API {exc.code}: {exc.read()[:400].decode('utf-8', 'replace')}")
 
 
+
+def dump_function_sources(names: list[str]) -> str:
+    """Emit the real CREATE statements of the given functions, read-only.
+
+    The migration chain calls a handful of functions that no migration ever
+    creates. Their only authority is the live database, so they are read from
+    pg_get_functiondef rather than reconstructed by hand.
+    """
+    wanted = ",".join(literal(n) for n in names)
+    rows = run_query(
+        os.environ["SUPABASE_PROJECT_REF"],
+        "select n.nspname || '.' || p.proname as name, "
+        "pg_get_functiondef(p.oid) as definition "
+        "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
+        f"where p.proname in ({wanted}) "
+        "and n.nspname in ('public','private') order by 1, 2",
+    )
+    out = ["-- Function sources read from the live database (read-only)."]
+    for row in rows:
+        out.append(f"-- {row['name']}")
+        out.append(row["definition"].rstrip().rstrip(";") + ";")
+        out.append("")
+    return "\n".join(out)
+
 def covered_tables() -> set[str]:
     names: set[str] = set()
     for path in sorted(MIGRATIONS.glob("*.sql")):
@@ -342,7 +366,14 @@ def main() -> int:
     parser.add_argument("--project-ref")
     parser.add_argument("--out", help="write the generated SQL here instead of stdout")
     parser.add_argument("--check", action="store_true", help="list uncovered tables and exit 1 if any")
+    parser.add_argument("--functions", nargs="+", metavar="NAME",
+                        help="print the live CREATE statement of these functions")
     args = parser.parse_args()
+
+    if args.functions:
+        os.environ.setdefault("SUPABASE_PROJECT_REF", project_ref(args.project_ref))
+        print(dump_function_sources(args.functions))
+        return 0
 
     sql, missing, stats = build_sql(project_ref(args.project_ref))
     print(
