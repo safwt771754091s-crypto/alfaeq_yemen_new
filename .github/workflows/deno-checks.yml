@@ -82,6 +82,27 @@ jobs:
               if not exists (select 1 from pg_roles where rolname='service_role') then create role service_role nologin; end if;
             end \$\$;"
 
+      - name: Create the audit_logs baseline
+        env:
+          PGPASSWORD: postgres
+        run: |
+          # audit_logs predates the migration ledger, so a bare Postgres does not
+          # have it. This is the live table's shape, taken from pg_dump.
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "
+            create table if not exists public.audit_logs (
+              id bigserial primary key,
+              actor_uid text,
+              action text not null,
+              result text not null,
+              source text not null,
+              target_uid text,
+              details jsonb not null default '{}'::jsonb,
+              created_at timestamptz not null default now()
+            );
+            create index if not exists idx_audit_logs_actor_created
+              on public.audit_logs (actor_uid, created_at desc);
+            alter table public.audit_logs enable row level security;"
+
       - name: Apply the audit migration
         env:
           PGPASSWORD: postgres
