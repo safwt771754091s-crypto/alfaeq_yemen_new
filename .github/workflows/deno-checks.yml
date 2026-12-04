@@ -113,8 +113,9 @@ jobs:
       - name: Race two workers on the same event
         working-directory: supabase/functions/automation-worker
         env:
+          PGHOST: localhost
           AUDIT_TEST_PASSWORD: postgres
-        run: python3 check-audit-concurrency.py ci-postgres postgres postgres
+        run: python3 check-audit-concurrency.py postgres postgres
 
       - name: The audit function is service_role only
         env:

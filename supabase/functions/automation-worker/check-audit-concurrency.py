@@ -44,17 +44,23 @@ def check(name, ok, detail=""):
 
 
 def host_port():
-    ip = subprocess.run(
-        ["docker", "inspect", "-f", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', CONTAINER],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    if not ip:
-        raise SystemExit(f"container {CONTAINER} has no bridge address")
-    private = ip.startswith(("10.", "127.", "172.16.", "172.17.", "172.18.", "172.19.",
-                             "172.2", "172.30.", "172.31.", "192.168."))
+    # A CI database is a service on localhost, not a container, so PGHOST wins.
+    direct = os.environ.get("PGHOST", "").strip()
+    if direct:
+        ip, port = direct, int(os.environ.get("PGPORT", "5432"))
+    else:
+        ip = subprocess.run(
+            ["docker", "inspect", "-f", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', CONTAINER],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        port = 5432
+        if not ip:
+            raise SystemExit(f"container {CONTAINER} has no bridge address")
+    private = ip in ("localhost",) or ip.startswith(("10.", "127.", "172.16.", "172.17.", "172.18.",
+                                                   "172.19.", "172.2", "172.30.", "172.31.", "192.168."))
     if not private:
         raise SystemExit(f"refusing to run against non-private address {ip}")
-    return ip, 5432
+    return ip, port
 
 
 HOST, PORT = host_port()
