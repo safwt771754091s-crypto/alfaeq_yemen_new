@@ -1,4 +1,4 @@
-import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
   authorizeCaller,
@@ -81,25 +81,48 @@ Deno.serve(async (req: Request) => {
     const uid = pick(data, "user_id", "userId", "uid", "sender_id", "owner_id");
     const table = pick(data, "table");
 
+    // The claim stops two workers owning one row, but not one worker running the
+    // same row twice: a crash after the audit write and before the status update
+    // lets reap_stale_automation_inbox() hand the row back, and the retry would
+    // append a second audit row for the same event. Keying on the event id makes
+    // the write idempotent across retries.
+    const alreadyAudited = async (action: string): Promise<boolean> => {
+      const { data: rows, error } = await admin.from("audit_logs")
+        .select("id,details").eq("action", action).eq("details->>event_id", eventId).limit(1);
+      if (error) throw new Error(`audit_lookup_failed: ${error.message}`);
+      return (rows?.length ?? 0) > 0;
+    };
+
     const order = orderAction(eventType, data, eventId);
     if (order) {
       if (order.result.skipped) return order;
       const details = order.result.audit as Record<string, unknown>;
+      if (await alreadyAudited(String(details.action))) {
+        const { audit: _audit, ...result } = order.result;
+        return { action: order.action, result: { ...result, duplicate: true } };
+      }
       const { error } = await admin.from("audit_logs").insert({
-        action: String(details.action), result: "success", source: "automation-worker", details,
+        action: String(details.action), result: "success", source: "automation-worker",
+        details: { ...details, event_id: eventId },
       });
       if (error) throw new Error(`audit_insert_failed: ${error.message}`);
-      const { audit, ...result } = order.result;
+      const { audit: _audit, ...result } = order.result;
       return { action: order.action, result };
     }
 
     const ledger = ledgerAction(eventType, data);
     if (ledger) {
       if (ledger.result.skipped) return ledger;
+      if (await alreadyAudited("automation.wallet_ledger")) {
+        return { action: ledger.action, result: { ...ledger.result, duplicate: true } };
+      }
       const { error } = await admin.from("audit_logs").insert({
         action: "automation.wallet_ledger", result: "success", source: "automation-worker",
         target_uid: String(ledger.result.ledgerUid),
-        details: { amount: ledger.result.amount, entry_id: ledger.result.entryId, entry_type: ledger.result.entryType },
+        details: {
+          amount: ledger.result.amount, entry_id: ledger.result.entryId,
+          entry_type: ledger.result.entryType, event_id: eventId,
+        },
       });
       if (error) throw new Error(`audit_insert_failed: ${error.message}`);
       return ledger;
@@ -245,8 +268,8 @@ Deno.serve(async (req: Request) => {
   }
 
   // Legacy queue remains supported so existing events can drain safely.
-  let legacyRows: any[] = [];
-  let legacyError: any = null;
+  let legacyRows: Array<Record<string, unknown>> = [];
+  let legacyError: { message: string } | null = null;
   if (includeLegacy) {
     const legacyResult = await admin.from("automation_events").select("*")
       .eq("status", "pending").lte("available_at", new Date().toISOString())

@@ -1,0 +1,42 @@
+name: Deno Checks
+
+on:
+  pull_request:
+    paths:
+      - 'supabase/functions/automation-worker/**'
+      - '.github/workflows/deno-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deno-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  automation-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check the worker
+        working-directory: supabase/functions/automation-worker
+        run: deno check index.ts actions.test.ts worker.test.ts auth-parity.test.ts
+
+      - name: Lint the worker
+        working-directory: supabase/functions/automation-worker
+        run: deno lint index.ts actions.ts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run the worker test suites
+        working-directory: supabase/functions/automation-worker
+        run: bash run-tests.sh

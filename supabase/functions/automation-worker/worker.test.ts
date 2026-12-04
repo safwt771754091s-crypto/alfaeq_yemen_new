@@ -20,7 +20,7 @@ const source = readFileSync(join(here, "index.ts"), "utf8")
 const probePath = join(here, ".worker-probe.ts");
 writeFileSync(probePath, `const createClient = (...args: any[]) => (globalThis as any).__createClient(...args);\n` + source);
 
-let handler: (req: Request) => Promise<Response>;
+let handler: ((req: Request) => Promise<Response>) | undefined;
 const env = { SUPABASE_URL: "http://supabase.test", SUPABASE_SERVICE_ROLE_KEY: "service-key", ALFAEQ_AUTOMATION_WORKER_SECRET: "worker-secret" };
 (globalThis as any).Deno = {
   env: { get: (key: string) => (env as any)[key] ?? "" },
@@ -46,6 +46,13 @@ class Store {
 
 function matches(row: Row, filter: Row): boolean {
   return Object.entries(filter).every(([key, value]) => String(row[key]) === String(value));
+}
+
+// `details->>event_id` is how the worker asks "was this event already recorded".
+// Resolve the JSON path so the duplicate check is exercised, not stubbed.
+function valueAt(row: Row, key: string): unknown {
+  if (!key.includes("->>")) return row[key];
+  return key.split("->>").reduce<any>((node, part) => (node == null ? undefined : node[part]), row);
 }
 
 function makeClient(store: Store) {
@@ -82,7 +89,7 @@ function makeClient(store: Store) {
               const raw = String(v);
               if (raw.startsWith("<=")) return new Date(row[k]).getTime() <= new Date(raw.slice(2)).getTime();
               if (raw.startsWith("<")) return Number(row[k]) < Number(raw.slice(1));
-              return String(row[k]) === raw;
+              return String(valueAt(row, k)) === raw;
             }),
           );
           if (limitCount !== null) data = data.slice(0, limitCount);
@@ -156,7 +163,7 @@ async function run(store: Store, opts: { relay?: { reachable: boolean; calls: nu
   (globalThis as any).fetch = makeFetch(store, relay);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (opts.secret !== "") headers["x-alfaeq-worker-secret"] = opts.secret ?? "endpoint-secret";
-  const response = await handler(new Request("http://worker.test", {
+  const response = await handler!(new Request("http://worker.test", {
     method: "POST", headers, body: JSON.stringify(opts.body ?? { limit: 5 }),
   }));
   return { status: response.status, body: await response.json(), relay };
@@ -285,7 +292,7 @@ const LEDGER_DATA = {
   seedInbox(store, "order.created:order-abc:v1", "order.created", ORDER_DATA);
   (globalThis as any).__createClient = () => makeClient(store);
   (globalThis as any).fetch = makeFetch(store, { reachable: true, calls: 0 });
-  const request = () => handler(new Request("http://worker.test", {
+  const request = () => handler!(new Request("http://worker.test", {
     method: "POST",
     headers: { "content-type": "application/json", "x-alfaeq-worker-secret": "endpoint-secret" },
     body: JSON.stringify({ limit: 5 }),
@@ -354,7 +361,7 @@ const LEDGER_DATA = {
   seedInbox(store, "order.created:order-abc:v1", "order.created", ORDER_DATA);
   (globalThis as any).__createClient = () => makeClient(store);
   (globalThis as any).fetch = makeFetch(store, { reachable: true, calls: 0 });
-  const response = await handler(new Request("http://worker.test", {
+  const response = await handler!(new Request("http://worker.test", {
     method: "POST", headers: { "content-type": "application/json", "x-alfaeq-automation-secret": "endpoint-secret" },
     body: JSON.stringify({ limit: 5 }),
   }));
@@ -365,8 +372,46 @@ const LEDGER_DATA = {
   const store = reset();
   (globalThis as any).__createClient = () => makeClient(store);
   (globalThis as any).fetch = makeFetch(store, { reachable: true, calls: 0 });
-  const response = await handler(new Request("http://worker.test", { method: "GET" }));
+  const response = await handler!(new Request("http://worker.test", { method: "GET" }));
   check("auth: non-POST is refused", response.status === 405, `status ${response.status}`);
+}
+
+// ---------------------------------------------------------------------------
+// Retry idempotency
+//
+// The claim stops two workers owning one row. It does not stop one worker
+// running the same row twice: if the process dies after the audit write and
+// before the status update, reap_stale_automation_inbox() hands the row back
+// and the retry used to append a second audit row for the same event.
+// ---------------------------------------------------------------------------
+
+{
+  const store = reset();
+  seedInbox(store, "order.created:order-abc:v1", "order.created", ORDER_DATA);
+  await run(store, { relay: { reachable: false, calls: 0 } });
+  const first = store.audit.filter((row) => row.action === "automation.order.created").length;
+  check("idempotency: the first run records one audit row", first === 1, `found ${first}`);
+
+  // Simulate the crash: the row is back in 'received' and runs again.
+  store.inbox[0].status = "received";
+  store.inbox[0].attempts = 1;
+  await run(store, { relay: { reachable: false, calls: 0 } });
+  const second = store.audit.filter((row) => row.action === "automation.order.created").length;
+  check("idempotency: a retried event does not append a second audit row", second === 1, `found ${second}`);
+  check("idempotency: the retry is still reported as processed", store.inbox[0].status === "processed", store.inbox[0].status);
+  check("idempotency: the retry says so instead of pretending to work",
+    (store.inbox[0].action_result as Row)?.duplicate === true, JSON.stringify(store.inbox[0].action_result));
+}
+
+{
+  const store = reset();
+  seedInbox(store, "wallet_ledger.created:ledger-1:v1", "wallet_ledger.created", LEDGER_DATA);
+  await run(store, { relay: { reachable: false, calls: 0 } });
+  store.inbox[0].status = "received";
+  store.inbox[0].attempts = 1;
+  await run(store, { relay: { reachable: false, calls: 0 } });
+  const rows = store.audit.filter((row) => row.action === "automation.wallet_ledger").length;
+  check("idempotency: a retried ledger event does not append a second audit row", rows === 1, `found ${rows}`);
 }
 
 // ---------------------------------------------------------------------------
