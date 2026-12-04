@@ -40,3 +40,72 @@ jobs:
       - name: Run the worker test suites
         working-directory: supabase/functions/automation-worker
         run: bash run-tests.sh
+
+  # The worker's in-memory stub cannot prove atomicity: it models the database's
+  # contract, not its locking. This job applies the migration to a real Postgres
+  # and races separate processes against one event.
+  audit-atomicity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the driver
+        run: pip install --quiet psycopg2-binary
+
+      - name: Create the Supabase roles
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "
+            do \$\$ begin
+              if not exists (select 1 from pg_roles where rolname='anon') then create role anon nologin; end if;
+              if not exists (select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin; end if;
+              if not exists (select 1 from pg_roles where rolname='service_role') then create role service_role nologin; end if;
+            end \$\$;"
+
+      - name: Apply the audit migration
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261204220000_automation_audit_atomic_v1.sql
+
+      - name: Race two workers on the same event
+        working-directory: supabase/functions/automation-worker
+        env:
+          AUDIT_TEST_PASSWORD: postgres
+        run: python3 check-audit-concurrency.py ci-postgres postgres postgres
+
+      - name: The audit function is service_role only
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -tAq -c "
+            select case
+              when has_function_privilege('anon','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'anon CAN execute'
+              when has_function_privilege('authenticated','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'authenticated CAN execute'
+              when not has_function_privilege('service_role','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'service_role CANNOT execute'
+              else 'service_role only'
+            end" | grep -qx 'service_role only'

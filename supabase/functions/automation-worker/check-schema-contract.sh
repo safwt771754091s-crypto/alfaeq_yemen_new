@@ -5,16 +5,23 @@
 # construction accepts any column name. This script covers the other half: that
 # every column the worker writes really exists in the schema the migrations build.
 #
-# Usage: ./check-schema-contract.sh <postgres-container> [psql-user]
+# Usage: ./check-schema-contract.sh <postgres-container> [psql-user] [database]
+#        PGHOST=localhost PGPASSWORD=... ./check-schema-contract.sh   (a service)
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 
-CONTAINER="${1:-pgperm}"
+TARGET="${1:-pgperm}"
 PSQL_USER="${2:-postgres}"
+DATABASE="${3:-postgres}"
 
-column_count() {
-  docker exec -i "$CONTAINER" psql -U "$PSQL_USER" -d postgres -tAq -c "$1" 2>/dev/null
-}
+# In CI the database is a service, not a container, so connect to it directly.
+if [ -n "${PGHOST:-}" ]; then
+  q() { psql -h "$PGHOST" -U "$PSQL_USER" -d "$DATABASE" -tAq -c "$1" 2>/dev/null; }
+else
+  q() { docker exec -i "$TARGET" psql -U "$PSQL_USER" -d "$DATABASE" -tAq -c "$1" 2>/dev/null; }
+fi
+
+column_count() { q "$1"; }
 
 fail=0
 check() {
@@ -36,9 +43,23 @@ check "audit_logs insert" audit_logs 5 "'action','result','source','target_uid',
 check "inbox claim + result" automation_event_inbox 8 "'status','attempts','last_error','processing_at','processed_at','available_at','action','action_result'"
 check "legacy queue result" automation_events 6 "'status','attempts','last_error','available_at','action','action_result'"
 
+# The worker records audits through this function instead of an insert, so a
+# missing function breaks every event the same way a missing column would.
+# oidvectortypes() is used instead of pg_get_function_identity_arguments(),
+# which also prints parameter names once an argument has a default.
+signature=$(q "select count(*) from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+  where n.nspname='public' and p.proname='record_automation_audit'
+    and oidvectortypes(p.proargtypes)='text, text, jsonb, text, text'")
+if [ "$signature" = "1" ]; then
+  printf '  ok    %-26s %s\n' "record_automation_audit" "present"
+else
+  printf '  FAIL  %-26s %s\n' "record_automation_audit" "missing from public"
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo
-  echo "FAIL: the worker writes a column this schema does not have"
+  echo "FAIL: the worker depends on a column or function this schema does not have"
   exit 1
 fi
 echo
