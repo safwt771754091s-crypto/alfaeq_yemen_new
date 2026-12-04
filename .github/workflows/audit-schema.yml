@@ -1,0 +1,53 @@
+name: Audit Schema
+
+# Read-only schema audit against the live project. Every query is a SELECT on
+# pg_catalog / information_schema; nothing is created, altered or dropped.
+# Produces the numbers the migration review needs: real table counts, the live
+# source of functions the chain calls but never creates, and the RLS/GRANT
+# state of the wallet and payment objects.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || '<secret-hidden>' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Table counts
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: python3 tools/audit_schema.py --tables | tee /tmp/tables.txt
+
+      - name: Wallet and payment security
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: python3 tools/audit_schema.py --security | tee /tmp/security.txt
+
+      - name: The five functions under review
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 tools/audit_schema.py --functions \
+            current_user_uid create_support_thread adjust_product_inventory \
+            rls_auto_enable wallet_credit > /tmp/functions.txt
+          head -80 /tmp/functions.txt
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: schema-audit
+          path: |
+            /tmp/tables.txt
+            /tmp/security.txt
+            /tmp/functions.txt
+          retention-days: 7

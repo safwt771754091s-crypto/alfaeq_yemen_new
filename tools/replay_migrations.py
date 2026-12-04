@@ -75,6 +75,9 @@ def main() -> int:
     ap.add_argument("--container", default="pgsupa")
     ap.add_argument("--keep", action="store_true", help="reuse a running container")
     ap.add_argument("--stubs", action="store_true", help="apply production-only objects first")
+    ap.add_argument("--chronological", action="store_true",
+                    help="apply every migration in filename order, the baseline included, "
+                         "instead of forcing the baseline to run first")
     args = ap.parse_args()
 
     if not args.keep:
@@ -92,14 +95,20 @@ def main() -> int:
         print("platform functions failed:", r.stderr.decode()[:400])
         return 1
 
-    r = psql(args.container, BASELINE.read_bytes())
-    if r.returncode != 0:
-        print("baseline failed:", r.stderr.decode()[:600])
-        return 1
-    print(f"applied {BASELINE.name}")
+    if not args.chronological:
+        r = psql(args.container, BASELINE.read_bytes())
+        if r.returncode != 0:
+            print("baseline failed:", r.stderr.decode()[:600])
+            return 1
+        print(f"applied {BASELINE.name}")
 
     files = sorted(MIGRATIONS.glob("*.sql"))
-    files = [f for f in files if f.name != BASELINE.name and f.name not in SKIP]
+    if args.chronological:
+        # The baseline carries the newest timestamp, so this puts it last. That
+        # is the only ordering a real rebuild would ever use.
+        files = [f for f in files if f.name not in SKIP]
+    else:
+        files = [f for f in files if f.name != BASELINE.name and f.name not in SKIP]
     ok, failures = 0, []
     for f in files:
         r = psql(args.container, f.read_bytes())
