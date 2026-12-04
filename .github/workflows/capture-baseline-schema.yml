@@ -1,0 +1,78 @@
+name: Capture Baseline Schema
+
+# Generates the baseline migration for tables that exist in production but have
+# no `create table` anywhere in supabase/migrations (see
+# tools/dump_baseline_schema.py). Read-only against the database: it only runs
+# SELECTs against pg_catalog, then uploads the generated SQL as an artifact.
+#
+# Nothing is committed and nothing is applied by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      out:
+        description: 'Path of the generated migration file'
+        type: string
+        default: 'supabase/migrations/20261204000000_baseline_core_schema_v1.sql'
+  # Validate the generator against the live catalog whenever it changes. Fork
+  # PRs have no access to the token, so they are skipped.
+  pull_request:
+    paths:
+      - 'tools/dump_baseline_schema.py'
+      - '.github/workflows/capture-baseline-schema.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OUT_PATH: ${{ inputs.out || 'supabase/migrations/20261204000000_baseline_core_schema_v1.sql' }}
+      # The project ref is not a credential: it is already public in the client
+      # and in every other workflow. supabase/.temp/ is git-ignored, so the
+      # linked-project file does not exist in CI.
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Verify the access token works
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::SUPABASE_ACCESS_TOKEN is not set."
+            exit 1
+          fi
+          code=$(curl -s -o /tmp/me.json -w '%{http_code}' \
+            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+            https://api.supabase.com/v1/projects)
+          echo "GET /v1/projects -> $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::The token is rejected by the Management API. Create an sbp_ token at https://supabase.com/dashboard/account/tokens and store it as SUPABASE_ACCESS_TOKEN."
+            exit 1
+          fi
+
+      - name: List uncovered tables
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: python3 tools/dump_baseline_schema.py --check | tee /tmp/uncovered.txt || true
+
+      - name: Generate baseline migration
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 tools/dump_baseline_schema.py --out "$OUT_PATH"
+          echo "--- head of generated file ---"
+          head -40 "$OUT_PATH"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: baseline-schema
+          path: ${{ env.OUT_PATH }}
+          retention-days: 7
