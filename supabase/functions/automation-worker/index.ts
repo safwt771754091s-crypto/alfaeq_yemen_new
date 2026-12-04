@@ -81,51 +81,52 @@ Deno.serve(async (req: Request) => {
     const uid = pick(data, "user_id", "userId", "uid", "sender_id", "owner_id");
     const table = pick(data, "table");
 
-    // The claim stops two workers owning one row, but not one worker running the
-    // same row twice: a crash after the audit write and before the status update
-    // lets reap_stale_automation_inbox() hand the row back, and the retry would
-    // append a second audit row for the same event. Keying on the event id makes
-    // the write idempotent across retries.
-    const alreadyAudited = async (action: string): Promise<boolean> => {
-      const { data: rows, error } = await admin.from("audit_logs")
-        .select("id,details").eq("action", action).eq("details->>event_id", eventId).limit(1);
-      if (error) throw new Error(`audit_lookup_failed: ${error.message}`);
-      return (rows?.length ?? 0) > 0;
+    // One audit row per (action, event_id), enforced by the database.
+    //
+    // A SELECT followed by an INSERT closes only the sequential retry window. Two
+    // workers overlapping on the same event — a stale claim reaped while the old
+    // invocation is still alive — both read "no row" and both insert. The check
+    // and the write therefore happen inside record_automation_audit(), under a
+    // transaction-scoped advisory lock on (action, event_id). It answers
+    // recorded=false when the row already existed, including when a concurrent
+    // caller wrote it while this one waited on the lock.
+    const recordAudit = async (
+      action: string,
+      details: Record<string, unknown>,
+      targetUid: string | null = null,
+    ): Promise<boolean> => {
+      const { data, error } = await admin.rpc("record_automation_audit", {
+        p_action: action,
+        p_event_id: eventId,
+        p_details: details,
+        p_source: "automation-worker",
+        p_target_uid: targetUid,
+      });
+      if (error) throw new Error(`audit_insert_failed: ${error.message}`);
+      return data?.recorded === true;
     };
 
     const order = orderAction(eventType, data, eventId);
     if (order) {
       if (order.result.skipped) return order;
       const details = order.result.audit as Record<string, unknown>;
-      if (await alreadyAudited(String(details.action))) {
-        const { audit: _audit, ...result } = order.result;
-        return { action: order.action, result: { ...result, duplicate: true } };
-      }
-      const { error } = await admin.from("audit_logs").insert({
-        action: String(details.action), result: "success", source: "automation-worker",
-        details: { ...details, event_id: eventId },
-      });
-      if (error) throw new Error(`audit_insert_failed: ${error.message}`);
+      const recorded = await recordAudit(String(details.action), details);
       const { audit: _audit, ...result } = order.result;
-      return { action: order.action, result };
+      return { action: order.action, result: recorded ? result : { ...result, duplicate: true } };
     }
 
     const ledger = ledgerAction(eventType, data);
     if (ledger) {
       if (ledger.result.skipped) return ledger;
-      if (await alreadyAudited("automation.wallet_ledger")) {
-        return { action: ledger.action, result: { ...ledger.result, duplicate: true } };
-      }
-      const { error } = await admin.from("audit_logs").insert({
-        action: "automation.wallet_ledger", result: "success", source: "automation-worker",
-        target_uid: String(ledger.result.ledgerUid),
-        details: {
+      const recorded = await recordAudit(
+        "automation.wallet_ledger",
+        {
           amount: ledger.result.amount, entry_id: ledger.result.entryId,
-          entry_type: ledger.result.entryType, event_id: eventId,
+          entry_type: ledger.result.entryType,
         },
-      });
-      if (error) throw new Error(`audit_insert_failed: ${error.message}`);
-      return ledger;
+        String(ledger.result.ledgerUid),
+      );
+      return { action: ledger.action, result: recorded ? ledger.result : { ...ledger.result, duplicate: true } };
     }
 
     switch (eventType) {

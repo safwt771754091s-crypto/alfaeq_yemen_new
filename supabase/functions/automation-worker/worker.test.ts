@@ -42,6 +42,10 @@ class Store {
   endpoint: Row | null = null;
   auditFailure = false;
   updates: Array<{ table: string; patch: Row; filter: Row }> = [];
+  // Every rpc name the worker invoked, so a regression back to a bare insert
+  // (which cannot be atomic) fails a test instead of passing quietly.
+  rpcCalls: string[] = [];
+  directAuditInserts = 0;
 }
 
 function matches(row: Row, filter: Row): boolean {
@@ -101,7 +105,10 @@ function makeClient(store: Store) {
         } else if (mode === "insert") {
           if (name === "audit_logs") {
             if (store.auditFailure) error = { message: "simulated_audit_failure" };
-            else store.audit.push({ ...inserted, id: store.audit.length + 1 });
+            else {
+              store.directAuditInserts += 1;
+              store.audit.push({ ...inserted, id: store.audit.length + 1 });
+            }
           }
           data = inserted;
         }
@@ -112,6 +119,35 @@ function makeClient(store: Store) {
   };
 
   return {
+    // The worker records audits through record_automation_audit(), so the stub
+    // has to model that function's contract: one row per (action, event_id),
+    // and recorded=false when the row already exists. The real atomicity is
+    // proven against Postgres in check-audit-concurrency.py; this stand-in only
+    // covers the worker's own logic.
+    rpc: (name: string, args: Row) => {
+      store.rpcCalls.push(name);
+      if (name !== "record_automation_audit") {
+        return Promise.resolve({ data: null, error: { message: `unexpected rpc ${name}` } });
+      }
+      if (store.auditFailure) {
+        return Promise.resolve({ data: null, error: { message: "simulated_audit_failure" } });
+      }
+      const action = String(args.p_action);
+      const eventId = String(args.p_event_id ?? "").trim();
+      const details = { ...(args.p_details as Row ?? {}) };
+      if (eventId !== "") {
+        const existing = store.audit.find((row) =>
+          row.action === action && String(row.details?.event_id ?? "") === eventId);
+        if (existing) return Promise.resolve({ data: { recorded: false, audit_id: existing.id }, error: null });
+        details.event_id = eventId;
+      }
+      const row = {
+        action, result: "success", source: String(args.p_source ?? "automation-worker"),
+        target_uid: args.p_target_uid ?? null, details, id: store.audit.length + 1,
+      };
+      store.audit.push(row);
+      return Promise.resolve({ data: { recorded: true, audit_id: row.id }, error: null });
+    },
     from: (name: string) => {
       if (name === "automation_endpoints") {
         const builder: any = {
@@ -302,6 +338,18 @@ const LEDGER_DATA = {
   const totalClaimed = bodies.reduce((sum, x) => sum + (x.claimed ?? 0), 0);
   check("race: only one worker claims the row", totalClaimed === 1, `claimed ${totalClaimed}`);
   check("race: only one audit row", store.audit.length === 1, `audit ${store.audit.length}`);
+}
+
+// The audit write must go through the atomic function. A plain insert here would
+// reintroduce the SELECT-then-INSERT race that two overlapping workers hit.
+{
+  const store = reset();
+  seedInbox(store, "order.created:order-abc:v1", "order.created", ORDER_DATA);
+  await run(store, { secret: "endpoint-secret" });
+  check("atomicity: the audit is written through record_automation_audit",
+    store.rpcCalls.includes("record_automation_audit"), JSON.stringify(store.rpcCalls));
+  check("atomicity: no direct insert into audit_logs", store.directAuditInserts === 0,
+    `${store.directAuditInserts} direct insert(s)`);
 }
 
 // A failing action is retried with backoff, then parked at the attempt cap.
