@@ -32,11 +32,18 @@ void main() {
         reason: 'automation_status must report the live enabled flag');
   });
 
-  test('a disabled endpoint makes the worker a no-op instead of an error', () {
+  test('a disabled endpoint stops the relay, not the built-in actions', () {
     final source = worker.readAsStringSync();
-    expect(source, contains('state: "disabled"'),
-        reason: 'the worker must exit cleanly when automation is off');
-    expect(source, contains('endpoint?.enabled'), reason: 'the flag must be checked');
+    expect(source, isNot(contains('state: "disabled"')),
+        reason: 'a disabled endpoint must not short-circuit the worker: the '
+            'built-in actions are the work, the relay is optional');
+    expect(source, contains('externalEndpointUsable'),
+        reason: 'the enabled flag must gate the relay, not the whole handler');
+    expect(source, contains('if (!relayUsable)'),
+        reason: 'the external send must be the only thing the flag blocks');
+    expect(source, contains('return Response.json({ ok: true, processed: 0, state: "disabled" })'),
+        isFalse,
+        reason: 'reporting success with processed:0 was the bug this guards');
   });
 
   test('orders are recorded locally and never depend on n8n', () {
