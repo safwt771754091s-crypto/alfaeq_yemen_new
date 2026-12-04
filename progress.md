@@ -1797,3 +1797,42 @@ audit:  target_uid='user-live' amount=250.75
 Both `order.created` and `wallet_ledger.created` round-trip: the order id comes
 from `aggregateId`, the ledger uid and amount come from `data.data.record`, and
 both land in `audit_logs` with the fields the table actually has.
+
+### CI and the test that asserted the defect
+
+`analyze-and-test` failed on the first push. The cause was not the worker: an
+existing Dart test required the bug to stay.
+
+```dart
+// test/automation_offline_test.dart, before
+test('a disabled endpoint makes the worker a no-op instead of an error', () {
+  expect(source, contains('state: "disabled"'));
+  expect(source, contains('endpoint?.enabled'));
+});
+```
+
+That is the exact behaviour this change removes, pinned as a requirement. It was
+rewritten to assert the corrected contract — the flag gates the relay only — and
+its four assertions were checked against both revisions:
+
+```
+OLD (main):   FAIL  (all four)
+NEW (branch): PASS  (all four)
+```
+
+The second push also failed, on my own mistake: `expect` takes
+`(actual, matcher, {reason})`, and `isFalse` was passed positionally. Fixed with
+`isNot(contains(...))`. Both failures were real and both were fixed rather than
+worked around.
+
+Final state of the branch's checks:
+
+```
+analyze-and-test            success
+build-web                   success
+build-android-debug         success
+static-security             success
+contract-and-supply-chain   success
+```
+
+PR: #284. Not merged, not deployed.
