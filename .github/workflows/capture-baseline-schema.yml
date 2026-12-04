@@ -14,14 +14,23 @@ on:
         description: 'Path of the generated migration file'
         type: string
         default: 'supabase/migrations/20261204000000_baseline_core_schema_v1.sql'
+  # Validate the generator against the live catalog whenever it changes. Fork
+  # PRs have no access to the token, so they are skipped.
+  pull_request:
+    paths:
+      - 'tools/dump_baseline_schema.py'
+      - '.github/workflows/capture-baseline-schema.yml'
 
 permissions:
   contents: read
 
 jobs:
   capture:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      OUT_PATH: ${{ inputs.out || 'supabase/migrations/20261204000000_baseline_core_schema_v1.sql' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -37,12 +46,12 @@ jobs:
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
-          python3 tools/dump_baseline_schema.py --out "${{ inputs.out }}"
+          python3 tools/dump_baseline_schema.py --out "$OUT_PATH"
           echo "--- head of generated file ---"
-          head -40 "${{ inputs.out }}"
+          head -40 "$OUT_PATH"
 
       - uses: actions/upload-artifact@v5
         with:
           name: baseline-schema
-          path: ${{ inputs.out }}
+          path: ${{ env.OUT_PATH }}
           retention-days: 7
