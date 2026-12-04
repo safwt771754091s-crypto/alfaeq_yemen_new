@@ -1983,3 +1983,57 @@ Both were caught by reading the job log, not by assuming the job was fine.
 - Neither is applied to production, deployed, or merged.
 - `audit_logs` grants are still broad for `anon`/`authenticated` (noted in
   Phase 2, not touched here — changing grants is a separate decision).
+
+## Merge to production (2026-12-04) — both PRs merged, migration applied, worker deployed
+
+Owner approved the merge. Order mattered, so it was checked before acting:
+merging a migration triggers `Apply Migrations` on push, and merging the worker
+triggers `Deploy Edge Functions`. Deploying the worker first would have shipped
+code calling a function that did not exist yet, and every audit write in the
+production queue would have failed.
+
+### Order and evidence
+
+| Step | Action | Evidence |
+|---|---|---|
+| 1 | merged PR #285 (migration only) | squash `80d53907` |
+| 2 | `Apply Migrations` on push | run `47442736670` success; log: `Changed in this push: .../20261204220000_automation_audit_atomic_v1.sql` then `Applied ...` |
+| 3 | confirmed the function landed | re-ran `mode=all`: `Already applied: .../20261204220000...` + `No migrations to apply.` The ledger row is written in the same transaction as the function, so this proves the function exists — not just that the workflow exited 0 |
+| 4 | merged PR #284 (worker) | squash `dc6aab69` |
+| 5 | `Deploy Edge Functions` on push | run `47443212201` success; log: `Deploying automation-worker`, `Deployed Functions ... automation-worker`, then `automation-worker -> HTTP 401` (correct: no worker secret) |
+
+Order was not assumed: the function was proven present in production before the
+worker that depends on it was allowed to deploy.
+
+### Post-merge verification on `main` (not on the branches)
+
+- Rebuilt a clean database from `main`'s migration + the `audit_logs` baseline,
+  ran `check-audit-concurrency.py`: **PASS 22 checks**.
+- `deno check` 2 files clean, `deno lint` clean.
+- `actions.test.ts` PASS 47, `auth-parity.test.ts` PASS 9 (0 widened),
+  `worker.test.ts` PASS 51.
+- `check-schema-contract.sh` on the full local schema: PASS, all columns plus
+  `record_automation_audit present`. (On the throwaway single-table database it
+  correctly fails — that database has no inbox tables. Not a regression.)
+- Worker rpc argument names verified character-for-character against the
+  production function signature (`p_action, p_event_id, p_details, p_source,
+  p_target_uid`). PostgREST resolves rpc arguments by name; a mismatch would
+  have failed only at runtime.
+
+### Pre-existing failure, NOT caused by this work
+
+`Supabase Preview` fails with `Remote migration versions not found in local
+migrations directory`. It fails identically on `11e391b9` and `36c7d106`, both
+before these changes, so it is a standing repo/tooling issue: the remote project
+has migration versions with no matching local file. Left alone — reconciling it
+means touching the remote ledger, which needs its own approval.
+
+### Remaining risk
+
+- The production queue's future audit writes now go through the rpc. Past rows
+  were not touched.
+- `audit_logs` grants are still broad for `anon`/`authenticated`.
+- The worker was deployed but no production event was fired as a live smoke
+  test; the audit path is covered by the real-Postgres suite instead. Triggering
+  a production event would write audit rows into live data, so it was not done
+  unilaterally.
