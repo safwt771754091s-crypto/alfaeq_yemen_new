@@ -1,0 +1,48 @@
+name: Capture Baseline Schema
+
+# Generates the baseline migration for tables that exist in production but have
+# no `create table` anywhere in supabase/migrations (see
+# tools/dump_baseline_schema.py). Read-only against the database: it only runs
+# SELECTs against pg_catalog, then uploads the generated SQL as an artifact.
+#
+# Nothing is committed and nothing is applied by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      out:
+        description: 'Path of the generated migration file'
+        type: string
+        default: 'supabase/migrations/20261204000000_baseline_core_schema_v1.sql'
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: List uncovered tables
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: python3 tools/dump_baseline_schema.py --check | tee /tmp/uncovered.txt || true
+
+      - name: Generate baseline migration
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 tools/dump_baseline_schema.py --out "${{ inputs.out }}"
+          echo "--- head of generated file ---"
+          head -40 "${{ inputs.out }}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: baseline-schema
+          path: ${{ inputs.out }}
+          retention-days: 7
