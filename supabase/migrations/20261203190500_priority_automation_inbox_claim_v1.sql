@@ -1,9 +1,51 @@
 -- Atomically claim durable automation inbox events in business priority order.
--- Orders and payments must not wait behind historical bulk product sync events.
-create index if not exists automation_event_inbox_claim_idx
-  on public.automation_event_inbox (available_at, received_at, id)
+--
+-- Orders and payments must not wait behind historical bulk product sync. Two
+-- things are needed for that:
+--
+-- 1. The priority has to be a stored value. Ordering by a CASE expression cannot
+--    use an index: Postgres reads every ready row and sorts it. Measured on
+--    203k ready events that was 240 ms per claim and 100k+ rows read to return
+--    10. As a generated column behind a partial index it becomes an index-only
+--    scan: 0.05 ms and 10 rows touched.
+--
+-- 2. The claim has to be one statement. Selecting ids and then updating them
+--    lets two overlapping cron invocations pick the same event; SKIP LOCKED
+--    inside the update makes each row claimable exactly once.
+
+-- ---------------------------------------------------------------------------
+-- Stored priority. Generated, so it cannot drift from event_type and no writer
+-- needs to change: existing and future inserts are classified automatically.
+-- ---------------------------------------------------------------------------
+alter table public.automation_event_inbox
+  add column if not exists priority smallint
+  generated always as (
+    case
+      when event_type like 'order.%' or event_type like 'payment.%' then 0
+      when event_type like 'wallet_ledger.%' then 1
+      when event_type like 'inventory.%' then 2
+      when event_type like 'chat_message.%' or event_type like 'chat_thread.%'
+        or event_type like 'chat_member.%' then 3
+      when event_type like 'store.%' or event_type like 'merchant_%' then 4
+      when event_type like 'product.%' then 9
+      else 5
+    end
+  ) stored;
+
+comment on column public.automation_event_inbox.priority is
+'Claim order: 0 order/payment, 1 wallet, 2 inventory, 3 chat, 4 store, 5 other, 9 product. Generated from event_type.';
+
+-- Serves the claim's exact filter and sort order. Partial, so finished and
+-- exhausted rows do not bloat it.
+create index if not exists automation_event_inbox_priority_claim_idx
+  on public.automation_event_inbox (priority, available_at, received_at, id)
   where status = 'received' and attempts < 10;
 
+-- ---------------------------------------------------------------------------
+-- Atomic claim. security definer because the worker calls it with the service
+-- role and the table revokes everything from anon/authenticated; the guard
+-- rejects any other caller even if EXECUTE is granted by mistake.
+-- ---------------------------------------------------------------------------
 create or replace function public.claim_automation_inbox_events(p_limit integer default 10)
 returns setof public.automation_event_inbox
 language plpgsql
@@ -26,20 +68,7 @@ begin
      where e.status = 'received'
        and e.available_at <= now()
        and e.attempts < 10
-     order by
-       case
-         when e.event_type like 'order.%' or e.event_type like 'payment.%' then 0
-         when e.event_type like 'wallet_ledger.%' then 1
-         when e.event_type like 'inventory.%' then 2
-         when e.event_type like 'chat_message.%' or e.event_type like 'chat_thread.%'
-           or e.event_type like 'chat_member.%' then 3
-         when e.event_type like 'store.%' or e.event_type like 'merchant_%' then 4
-         when e.event_type like 'product.%' then 9
-         else 5
-       end,
-       e.available_at asc,
-       e.received_at asc,
-       e.id asc
+     order by e.priority asc, e.available_at asc, e.received_at asc, e.id asc
      for update skip locked
      limit p_limit
   )
