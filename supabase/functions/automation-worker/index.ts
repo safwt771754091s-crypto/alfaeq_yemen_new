@@ -1,5 +1,17 @@
-import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  authorizeCaller,
+  endpointState,
+  externalEndpointUsable,
+  interpretClaim,
+  ledgerAction,
+  MAX_ATTEMPTS,
+  orderAction,
+  pick,
+  productIdOf,
+  retryDelaySeconds,
+} from "./actions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
@@ -11,31 +23,42 @@ Deno.serve(async (req: Request) => {
   if (!SUPABASE_URL || !SERVICE_ROLE_KEY) return Response.json({ ok: false, error: "server_configuration_missing" }, { status: 500 });
 
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+
+  // The endpoint row describes the optional external relay. It is read here and
+  // nowhere else: a missing, disabled or unreachable relay must not stop the
+  // built-in actions, which are the actual work.
   const { data: endpoint, error: endpointError } = await admin.from("automation_endpoints")
     .select("endpoint_url,shared_secret,enabled").eq("id", "n8n").maybeSingle();
 
   if (endpointError) return Response.json({ ok: false, error: "endpoint_lookup_failed", detail: endpointError.message }, { status: 500 });
-  if (!endpoint?.enabled || !endpoint.endpoint_url || !endpoint.shared_secret) {
-    return Response.json({ ok: true, processed: 0, state: "disabled" });
-  }
 
-  const internalSecret = req.headers.get("x-alfaeq-worker-secret") ?? "";
-  let workerId = "automation-worker";
-  if (WORKER_SECRET && internalSecret === WORKER_SECRET) workerId = "internal:n8n";
-  else if (internalSecret && internalSecret === endpoint.shared_secret) workerId = "internal:db-trigger";
-  else return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  const state = endpointState(endpoint);
+  const relayUsable = externalEndpointUsable(endpoint);
+
+  // Authorization is unchanged: the database trigger and the control plane both
+  // authenticate with the endpoint secret. That secret is a credential, not a
+  // configuration flag, so requiring it does not tie the actions to the relay.
+  const caller = authorizeCaller({
+    presentedWorkerSecret: req.headers.get("x-alfaeq-worker-secret") ?? "",
+    presentedEndpointSecret: req.headers.get("x-alfaeq-automation-secret") ?? "",
+    workerSecret: WORKER_SECRET,
+    endpointSecret: String(endpoint?.shared_secret ?? ""),
+  });
+  if (!caller) return Response.json({ ok: false, error: "unauthorized", endpointState: state }, { status: 401 });
 
   const body = await req.json().catch(() => ({}));
   const requestedLimit = Number(body?.limit ?? 5);
   const limit = Number.isFinite(requestedLimit) ? Math.min(5, Math.max(1, Math.floor(requestedLimit))) : 5;
   const includeLegacy = body?.includeLegacy === true;
 
+  // Only called when the relay is configured and its host answered the probe.
   const send = async (payload: Record<string, unknown>) => {
-    const response = await fetch(endpoint.endpoint_url, {
+    if (!relayUsable) return { ok: false, status: 0, text: "relay_not_configured" };
+    const response = await fetch(endpoint!.endpoint_url!, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-alfaeq-automation-secret": endpoint.shared_secret,
+        "x-alfaeq-automation-secret": endpoint!.shared_secret!,
       },
       body: JSON.stringify(payload),
     });
@@ -49,69 +72,67 @@ Deno.serve(async (req: Request) => {
   // state. Returning skipped (not failed) keeps an event that has nothing to do out of the
   // retry loop.
   //
-  // Payloads arrive in several shapes: the flat form the gateway accepts ({order_id, ...}),
-  // the Supabase webhook form ({data:{table,record,previous}}), and that same form wrapped one
-  // more time by the legacy queue ({data:{data:{record}}}). Walk the nesting instead of
-  // assuming a depth, or every action reports a missing id.
-  const pick = (data: Record<string, unknown>, ...keys: string[]): string => {
-    const sources: Array<Record<string, unknown>> = [];
-    const walk = (node: unknown, depth: number) => {
-      if (!node || typeof node !== "object" || depth > 4) return;
-      const record = node as Record<string, unknown>;
-      sources.push(record);
-      for (const key of ["data", "record", "previous"]) {
-        const child = record[key];
-        if (child && typeof child === "object") walk(child, depth + 1);
-      }
-    };
-    walk(data, 0);
-    for (const source of sources) {
-      for (const key of keys) {
-        const value = source[key];
-        if (value !== undefined && value !== null && String(value) !== "") return String(value);
-      }
-    }
-    return "";
-  };
-
-  const runAction = async (eventType: string, data: Record<string, unknown>): Promise<{ action: string; result: Record<string, unknown> }> => {
-    const orderId = pick(data, "order_id", "orderId", "id");
+  // Payload extraction lives in actions.ts and is covered by actions.test.ts, which asserts
+  // against the shapes the migrations actually write. `aggregateId` is the order id in
+  // order.created; the envelope's own `id` is the event id and must never be used for it.
+  const runAction = async (eventType: string, data: Record<string, unknown>, eventId: string): Promise<{ action: string; result: Record<string, unknown> }> => {
     const storeId = pick(data, "store_id", "storeId");
-    // A product row's primary key is `id`; there is no product_id column, so fall back to it.
-    const productId = pick(data, "product_id", "productId") || pick(data, "id");
     const threadId = pick(data, "thread_id", "threadId");
     const uid = pick(data, "user_id", "userId", "uid", "sender_id", "owner_id");
     const table = pick(data, "table");
 
+    // One audit row per (action, event_id), enforced by the database.
+    //
+    // A SELECT followed by an INSERT closes only the sequential retry window. Two
+    // workers overlapping on the same event — a stale claim reaped while the old
+    // invocation is still alive — both read "no row" and both insert. The check
+    // and the write therefore happen inside record_automation_audit(), under a
+    // transaction-scoped advisory lock on (action, event_id). It answers
+    // recorded=false when the row already existed, including when a concurrent
+    // caller wrote it while this one waited on the lock.
+    const recordAudit = async (
+      action: string,
+      details: Record<string, unknown>,
+      targetUid: string | null = null,
+    ): Promise<boolean> => {
+      const { data, error } = await admin.rpc("record_automation_audit", {
+        p_action: action,
+        p_event_id: eventId,
+        p_details: details,
+        p_source: "automation-worker",
+        p_target_uid: targetUid,
+      });
+      if (error) throw new Error(`audit_insert_failed: ${error.message}`);
+      return data?.recorded === true;
+    };
+
+    const order = orderAction(eventType, data, eventId);
+    if (order) {
+      if (order.result.skipped) return order;
+      const details = order.result.audit as Record<string, unknown>;
+      const recorded = await recordAudit(String(details.action), details);
+      const { audit: _audit, ...result } = order.result;
+      return { action: order.action, result: recorded ? result : { ...result, duplicate: true } };
+    }
+
+    const ledger = ledgerAction(eventType, data);
+    if (ledger) {
+      if (ledger.result.skipped) return ledger;
+      const recorded = await recordAudit(
+        "automation.wallet_ledger",
+        {
+          amount: ledger.result.amount, entry_id: ledger.result.entryId,
+          entry_type: ledger.result.entryType,
+        },
+        String(ledger.result.ledgerUid),
+      );
+      return { action: ledger.action, result: recorded ? ledger.result : { ...ledger.result, duplicate: true } };
+    }
+
     switch (eventType) {
-      case "order.created":
-      case "order.updated": {
-        // Orders already notify their parties through a database trigger; the automation step
-        // records the transition for operators instead of duplicating the notification.
-        if (!orderId) return { action: "order.track", result: { ok: true, skipped: "no_order_id" } };
-        const { error } = await admin.from("audit_logs").insert({
-          action: `automation.${eventType}`, result: "success", source: "automation-worker",
-          details: { order_id: orderId, status: data.status ?? null },
-        });
-        if (error) throw new Error(`audit_insert_failed: ${error.message}`);
-        return { action: "order.track", result: { ok: true, orderId } };
-      }
-
-      case "wallet_ledger.created":
-      case "wallet.ledger_created": {
-        const amount = Number(data.amount ?? 0);
-        const ledgerUid = String(data.uid ?? data.user_id ?? "");
-        if (!ledgerUid) return { action: "ledger.audit", result: { ok: true, skipped: "no_uid" } };
-        const { error } = await admin.from("audit_logs").insert({
-          action: "automation.wallet_ledger", result: "success", source: "automation-worker",
-          target_uid: ledgerUid, details: { amount, entry_id: data.id ?? data.entry_id ?? null },
-        });
-        if (error) throw new Error(`audit_insert_failed: ${error.message}`);
-        return { action: "ledger.audit", result: { ok: true, amount } };
-      }
-
       case "product.created":
       case "product.updated": {
+        const productId = productIdOf(data, eventId);
         if (!productId) return { action: "product.sync", result: { ok: true, skipped: "no_product_id" } };
         // Real work, not a no-op: keep the denormalised search fields aligned with the row the
         // event describes, and flag products whose stock or price is unusable so the catalogue
@@ -157,7 +178,7 @@ Deno.serve(async (req: Request) => {
       }
 
       default:
-        if (!uid && !orderId && !storeId && !productId && !threadId) {
+        if (!uid && !storeId && !threadId) {
           return { action: "record_only", result: { ok: true, skipped: "no_action_defined", table } };
         }
         return { action: "record_only", result: { ok: true, eventType, table } };
@@ -165,17 +186,19 @@ Deno.serve(async (req: Request) => {
   };
 
   let processed = 0, failed = 0, claimed = 0;
-  const errors: Array<{eventId:string; status?:number; detail:string}> = [];
+  const errors: Array<{ eventId: string; status?: number; detail: string }> = [];
 
   // Probe the external endpoint once per invocation instead of once per event: a dead host
-  // used to cost a round trip per event and drove every event to its attempt cap.
+  // used to cost a round trip per event and drove every event to its attempt cap. When the
+  // relay is not configured there is nothing to probe and nothing to wait for.
   const probeEndpoint = async (): Promise<boolean> => {
+    if (!relayUsable) return false;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4000);
-      const response = await fetch(endpoint.endpoint_url, {
+      const response = await fetch(endpoint!.endpoint_url!, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-alfaeq-automation-secret": endpoint.shared_secret },
+        headers: { "content-type": "application/json", "x-alfaeq-automation-secret": endpoint!.shared_secret! },
         body: JSON.stringify({ probe: true }),
         signal: controller.signal,
       });
@@ -189,7 +212,7 @@ Deno.serve(async (req: Request) => {
 
   // New durable ingress path.
   const { data: inboxRows, error: inboxError } = await admin.from("automation_event_inbox")
-    .select("*").eq("status", "received").lte("available_at", new Date().toISOString()).lt("attempts", 10)
+    .select("*").eq("status", "received").lte("available_at", new Date().toISOString()).lt("attempts", MAX_ATTEMPTS)
     .order("available_at", { ascending: true }).order("received_at", { ascending: true }).limit(Math.ceil(limit / 2));
 
   if (inboxError) return Response.json({ ok: false, error: "inbox_select_failed", detail: inboxError.message }, { status: 500 });
@@ -200,7 +223,8 @@ Deno.serve(async (req: Request) => {
       .update({ status: "processing", attempts: nextAttempt, last_error: null, processing_at: new Date().toISOString() })
       .eq("id", event.id).eq("status", "received").select("id");
 
-    if (claimError || !claimedRows?.length) continue;
+    const claim = interpretClaim(claimError, claimedRows);
+    if (!claim.ok) continue;
     claimed++;
 
     const payload = {
@@ -217,7 +241,11 @@ Deno.serve(async (req: Request) => {
     try {
       // The built-in action is the real work. The external endpoint is an optional extra: it
       // is only called when reachable, and its failure never fails the event.
-      const { action, result } = await runAction(String(event.event_type), (event.data ?? {}) as Record<string, unknown>);
+      const { action, result } = await runAction(
+        String(event.event_type),
+        (event.data ?? {}) as Record<string, unknown>,
+        String(event.event_id),
+      );
       let external: { ok: boolean; status?: number; text?: string } = { ok: false };
       if (EXTERNAL_ENDPOINT_REACHABLE) {
         try { external = await send(payload); } catch { external = { ok: false }; }
@@ -228,9 +256,9 @@ Deno.serve(async (req: Request) => {
       }).eq("id", event.id);
       processed++;
     } catch (error) {
-      const delay = Math.min(3600, Math.max(15, Math.pow(2, nextAttempt) * 15));
+      const delay = retryDelaySeconds(nextAttempt);
       await admin.from("automation_event_inbox").update({
-        status: nextAttempt >= 10 ? "failed" : "received",
+        status: nextAttempt >= MAX_ATTEMPTS ? "failed" : "received",
         available_at: new Date(Date.now() + delay * 1000).toISOString(),
         last_error: String(error).slice(0, 2000),
         processing_at: null,
@@ -241,12 +269,12 @@ Deno.serve(async (req: Request) => {
   }
 
   // Legacy queue remains supported so existing events can drain safely.
-  let legacyRows: any[] = [];
-  let legacyError: any = null;
+  let legacyRows: Array<Record<string, unknown>> = [];
+  let legacyError: { message: string } | null = null;
   if (includeLegacy) {
     const legacyResult = await admin.from("automation_events").select("*")
       .eq("status", "pending").lte("available_at", new Date().toISOString())
-      .lt("attempts", 10).not("event_type", "in", "('test.ping','system.test','system.automation_drain_kick')")
+      .lt("attempts", MAX_ATTEMPTS).not("event_type", "in", "('test.ping','system.test','system.automation_drain_kick')")
       .order("id", { ascending: true }).limit(Math.max(0, limit - claimed));
     legacyRows = legacyResult.data ?? [];
     legacyError = legacyResult.error;
@@ -259,7 +287,9 @@ Deno.serve(async (req: Request) => {
     const { data: claimedRows, error: claimError } = await admin.from("automation_events")
       .update({ status: "processing", attempts: nextAttempt, last_error: null })
       .eq("id", event.id).eq("status", "pending").select("id");
-    if (claimError || !claimedRows?.length) continue;
+
+    const claim = interpretClaim(claimError, claimedRows);
+    if (!claim.ok) continue;
     claimed++;
 
     const payload = {
@@ -276,7 +306,11 @@ Deno.serve(async (req: Request) => {
     try {
       // Same rule as the inbox path: the built-in action is the work, the dead external
       // endpoint is never allowed to fail the event.
-      const { action, result } = await runAction(String(event.event_type), (event.payload ?? {}) as Record<string, unknown>);
+      const { action, result } = await runAction(
+        String(event.event_type),
+        (event.payload ?? {}) as Record<string, unknown>,
+        String(event.id),
+      );
       let external: { ok: boolean } = { ok: false };
       if (EXTERNAL_ENDPOINT_REACHABLE) {
         try { external = await send(payload); } catch { external = { ok: false }; }
@@ -289,9 +323,9 @@ Deno.serve(async (req: Request) => {
     } catch (error) {
       failed++;
       errors.push({ eventId: String(event.id), detail: String(error).slice(0, 1000) });
-      const delay = Math.min(3600, Math.max(15, Math.pow(2, nextAttempt) * 15));
+      const delay = retryDelaySeconds(nextAttempt);
       await admin.from("automation_events").update({
-        status: nextAttempt >= 10 ? "failed" : "pending",
+        status: nextAttempt >= MAX_ATTEMPTS ? "failed" : "pending",
         available_at: new Date(Date.now() + delay * 1000).toISOString(),
         last_error: String(error).slice(0, 2000),
       }).eq("id", event.id);
@@ -301,7 +335,9 @@ Deno.serve(async (req: Request) => {
   if (claimed === 0) await sleep(50);
   return Response.json({
     ok: failed === 0,
-    workerId,
+    workerId: caller.workerId,
+    endpointState: state,
+    relayReachable: EXTERNAL_ENDPOINT_REACHABLE,
     candidates: (inboxRows?.length ?? 0) + (legacyRows?.length ?? 0),
     claimed,
     processed,

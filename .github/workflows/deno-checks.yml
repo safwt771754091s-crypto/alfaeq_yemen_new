@@ -1,0 +1,133 @@
+name: Deno Checks
+
+on:
+  pull_request:
+    paths:
+      - 'supabase/functions/automation-worker/**'
+      - '.github/workflows/deno-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deno-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  automation-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check the worker
+        working-directory: supabase/functions/automation-worker
+        run: deno check index.ts actions.test.ts worker.test.ts auth-parity.test.ts
+
+      - name: Lint the worker
+        working-directory: supabase/functions/automation-worker
+        run: deno lint index.ts actions.ts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run the worker test suites
+        working-directory: supabase/functions/automation-worker
+        run: bash run-tests.sh
+
+  # The worker's in-memory stub cannot prove atomicity: it models the database's
+  # contract, not its locking. This job applies the migration to a real Postgres
+  # and races separate processes against one event.
+  audit-atomicity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the driver
+        run: pip install --quiet psycopg2-binary
+
+      - name: Create the Supabase roles
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "
+            do \$\$ begin
+              if not exists (select 1 from pg_roles where rolname='anon') then create role anon nologin; end if;
+              if not exists (select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin; end if;
+              if not exists (select 1 from pg_roles where rolname='service_role') then create role service_role nologin; end if;
+            end \$\$;"
+
+      - name: Create the audit_logs baseline
+        env:
+          PGPASSWORD: postgres
+        run: |
+          # audit_logs predates the migration ledger, so a bare Postgres does not
+          # have it. This is the live table's shape, taken from pg_dump.
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "
+            create table if not exists public.audit_logs (
+              id bigserial primary key,
+              actor_uid text,
+              action text not null,
+              result text not null,
+              source text not null,
+              target_uid text,
+              details jsonb not null default '{}'::jsonb,
+              created_at timestamptz not null default now()
+            );
+            create index if not exists idx_audit_logs_actor_created
+              on public.audit_logs (actor_uid, created_at desc);
+            alter table public.audit_logs enable row level security;"
+
+      - name: Apply the audit migration
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261204220000_automation_audit_atomic_v1.sql
+
+      - name: Race two workers on the same event
+        working-directory: supabase/functions/automation-worker
+        env:
+          PGHOST: localhost
+          AUDIT_TEST_PASSWORD: postgres
+        run: python3 check-audit-concurrency.py postgres postgres
+
+      - name: The audit function is service_role only
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -tAq -c "
+            select case
+              when has_function_privilege('anon','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'anon CAN execute'
+              when has_function_privilege('authenticated','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'authenticated CAN execute'
+              when not has_function_privilege('service_role','public.record_automation_audit(text,text,jsonb,text,text)','execute')
+                then 'service_role CANNOT execute'
+              else 'service_role only'
+            end" | grep -qx 'service_role only'
