@@ -1620,3 +1620,151 @@ old `applied=0 missed=199` bug where a sweep went green having done nothing.
 Owner action: replace `SUPABASE_SERVICE_ROLE_KEY` with the `service_role` key
 from Project Settings -> API keys. Until then the fallback covers it, and the
 stored secret is only used when its role is really `service_role`.
+
+---
+
+## 2026-12-04 — automation worker: built-in actions no longer gated by the relay (PR #281 follow-up)
+
+Branch `fix/automation-internal-actions`, based on `main` at `36c7d106`.
+Scope: the four defects named in the directive. No schema change, no migration,
+no production write, nothing merged.
+
+### What was actually broken
+
+PR #281 added `runAction` to the worker but left it behind the `automation_endpoints`
+gate. The gate ran before anything else and returned early:
+
+```
+if (!endpoint?.enabled || !endpoint.endpoint_url || !endpoint.shared_secret)
+  return Response.json({ ok: true, processed: 0, state: "disabled" });
+```
+
+So with the n8n row missing or disabled the worker reported success having done
+nothing. The actions were dead code that looked alive.
+
+Three payload defects sat behind that gate and were therefore invisible:
+
+| defect | cause | effect |
+| --- | --- | --- |
+| `order.created` lost the order | `pick(data,"order_id","orderId","id")` — the order payload has `aggregateId`, and `id` in the envelope is the *event* id | `skipped:"no_order_id"`, or the event id recorded as an order id |
+| `wallet_ledger` lost the ledger | `data.amount` and `data.uid` read at the root; the row is at `data.data.record` | `skipped:"no_uid"`, amount 0 |
+| `product.*` lost the product | `pick(data,"id")` on a `{data:{record:{id}}}` payload can match the envelope's own `id` | wrong row updated |
+
+### The fix
+
+- `actions.ts` — new pure module holding payload extraction, the action dispatch
+  and the authorization decision. No I/O, so it is testable without a network.
+- `index.ts` — reads the endpoint row once, then treats it as *relay configuration
+  only*. `endpointState` (`unconfigured` / `disabled` / `configured`) and
+  `relayReachable` are reported in the response; neither can stop an action.
+- The external call is probed once per invocation and its failure never fails the
+  event. That was already the intent of #281; it is now true even when the row is
+  absent, because absence no longer short-circuits.
+- `aggregateId` is the order id for `order.created`; the envelope id is passed
+  separately as `eventId` so the two can never be confused.
+- `wallet_ledger` reads `wallet_uid` / `user_id` / `amount` from the nested
+  `data.data.record` shape the trigger actually writes.
+
+### Authorization was not weakened
+
+The requirement was to keep `shared_secret` verification. Both secrets remain
+mandatory credentials:
+
+| caller | header | secret matched |
+| --- | --- | --- |
+| database trigger, stale-claim recovery, `developer-control` | `x-alfaeq-worker-secret` | endpoint row's `shared_secret` |
+| same callers, if `ALFAEQ_AUTOMATION_WORKER_SECRET` is set | `x-alfaeq-worker-secret` | worker secret |
+| any caller | `x-alfaeq-automation-secret` | endpoint row's `shared_secret` |
+
+`auth-parity.test.ts` runs the pre-fix gate and the new gate over nine
+secret/configuration combinations and fails if any cell differs or any cell moves
+from denied to allowed. Result: **9/9 identical, 0 widened.**
+
+The honest trade-off, stated plainly: the endpoint secret is also the relay's
+credential, so "decouple" here means the *actions* no longer depend on the relay,
+not that the worker became callable without a secret. Making it callable without
+one would have been the weakening the directive forbids.
+
+### Evidence
+
+Test suites, all executed, via `./run-tests.sh`:
+
+```
+actions.test.ts        PASS 47 assertions
+auth-parity.test.ts    PASS 9 cases identical; 0 widened
+worker.test.ts         PASS 44 assertions
+```
+
+`worker.test.ts` is not a mock suite. It loads the real `index.ts` with only
+`Deno.env`/`Deno.serve` stubbed, and drives the handler with an in-memory
+PostgREST stand-in, so the worker's own claim, retry, idempotency and response
+code paths execute.
+
+The same 44 assertions were run against `main`'s worker to prove they detect the
+bugs:
+
+```
+main  : FAILED 21 of 44
+fixed : PASS   44 assertions
+```
+
+Failures on `main` included `processed: 0` with `state:"disabled"`,
+`skipped:"no_order_id"`, `skipped:"no_uid"`, a failing action reporting
+`ok:true`, and the database trigger's own header being rejected with 401.
+
+Behaviour verified through the real handler:
+
+- unconfigured / disabled / unreachable relay: event still processed, audit row written, relay never contacted (or probed exactly once).
+- a replayed event is not claimed twice; two concurrent invocations claim one row in total.
+- a failing action returns 502, increments `attempts`, sets `available_at` forward, and parks at `failed` on the tenth attempt.
+- exhausted rows (`attempts = 10`) are never candidates.
+- no secret or a wrong secret returns 401; the trigger's header still returns 200.
+
+### Schema behaviour, tested on a real Postgres
+
+PR #280's `claim_automation_inbox_events` migration was applied to a real
+Supabase Postgres 15 image and probed, because the worker depends on it:
+
+- priority: with five `product.updated` rows queued an hour earlier, `claim(2)` returned `order-1` first, then `product-1`.
+- attempts: a fresh row came back with `attempts = 1`; a row already at 10 was not returned.
+- backoff: a row with `available_at` five minutes out was not claimed.
+- bounds: `claim(0)` and `claim(51)` both raise `invalid_batch_size`.
+- concurrency: three parallel claimers over ten rows returned **10 rows with zero duplicates**.
+- privileges: `anon` and `authenticated` are refused `permission denied for function`; `service_role` without the JWT claim gets `service_role_required`.
+
+Two things that are easy to trip over, recorded so the next session does not:
+
+- the function needs `processing_at` (from `20261009120000`) and `available_at` (from `20260930201000`); on a fresh database it fails to compile without them.
+- **PR #280 would silently revert #281.** Its branch base `2e843e77` predates `3933d6be`, and its `index.ts` hunk is a full-file replacement. Merging it as-is deletes `runAction` and restores the dead-endpoint bug this change fixes. It needs rebasing, not merging.
+
+### Verification status, stated honestly
+
+| check | result |
+| --- | --- |
+| `./run-tests.sh` (3 suites) | PASS |
+| handler parses under Node type-stripping | PASS |
+| same suite against `main` | 21 failures — the tests bite |
+| SQL behaviour of the claim function | PASS on Postgres 15 |
+| live function ACLs read from the audit artifact | `wallet_credit` / `wallet_debit`: `postgres`, `service_role` only |
+| `deno check` / `deno lint` | **not run — Deno is not installed in this sandbox** |
+| deployed to Supabase | **no — production deploy needs the owner's explicit approval** |
+
+The Management API token in this sandbox is expired (`JWT could not be decoded`),
+so no live query was possible; the ACL reading above comes from the `schema-audit`
+artifact of run `47424059302`, which is live production output.
+
+### Files
+
+- `supabase/functions/automation-worker/actions.ts` (new)
+- `supabase/functions/automation-worker/actions.test.ts` (new)
+- `supabase/functions/automation-worker/worker.test.ts` (new)
+- `supabase/functions/automation-worker/auth-parity.test.ts` (new)
+- `supabase/functions/automation-worker/run-tests.sh` (new)
+- `supabase/functions/automation-worker/index.ts` (rewritten around the module)
+
+### Cost and dependencies
+
+No new dependency, no paid service, no schema change. Runtime imports are
+unchanged (`npm:@supabase/supabase-js@2`, the edge-runtime types). Tests need only
+Node >= 22 for type stripping. The function does less network work than before:
+one probe per invocation instead of one call per event.
