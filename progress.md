@@ -1620,3 +1620,45 @@ old `applied=0 missed=199` bug where a sweep went green having done nothing.
 Owner action: replace `SUPABASE_SERVICE_ROLE_KEY` with the `service_role` key
 from Project Settings -> API keys. Until then the fallback covers it, and the
 stored secret is only used when its role is really `service_role`.
+
+## Baseline schema capture (PR #283)
+
+### Problem
+
+Phase-0 audit: 18 tables the client uses (`users`, `orders`, `wallets`,
+`products`, `stores`, `carts`, `chat_threads`, `chat_messages`, `drivers`,
+`media`, `notifications`, `payments`, `reviews`, `audit_logs`, …) exist in
+production but have **no `create table`** in `supabase/migrations`. Production
+works only because the schema predates the ledger; a fresh environment cannot
+be built from the repository at all.
+
+### Change
+
+- `tools/dump_baseline_schema.py` — reads `pg_catalog` through the Management
+  API and emits idempotent DDL for exactly the uncovered tables: columns,
+  sequences, PK/unique/check constraints, foreign keys, non-constraint indexes,
+  and `enable row level security`. Read-only; SELECTs only.
+- `.github/workflows/capture-baseline-schema.yml` — runs the tool and uploads
+  the SQL as an artifact. Commits nothing, applies nothing.
+- `.gitignore` — ignore `__pycache__/` and `*.pyc`.
+
+### Evidence
+
+| check | result |
+| --- | --- |
+| generator vs synthetic catalog | correct DDL; PK-backed index omitted; FK emitted after tables; sequence before table |
+| generator vs serial default | `create sequence if not exists` emitted before the table |
+| workflow YAML parse (18 files) | 0 invalid |
+| PR #283 diff vs `origin/main` | 2 files, +364 |
+
+### Not yet verified
+
+The generator has **not** been run against production. The access token in the
+sandbox is the old 53-character `AQ.Ab8…` value and `/v1/projects` returns
+`401`; the capture run (`47402009438`) has been `queued` since 18:50 with no
+runner assigned, along with every other run in the repository (6 queued, 0 in
+progress). The generated file therefore does not exist yet.
+
+Owner action: confirm GitHub Actions can start runners, then re-run
+`Capture Baseline Schema` and commit the artifact as
+`supabase/migrations/20261204000000_baseline_core_schema_v1.sql`.
