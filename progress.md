@@ -1,5 +1,95 @@
 # Alfaeq Yemen — Engineering Progress
 
+## Independent review of PR #280, #281, #283 — 2026-10-03
+
+Read-only review. No merge, no production write, no migration applied to the
+live project. Everything below is measured, not inferred.
+
+### PR #281 (merged) — the built-in actions are gated on the dead endpoint
+
+`main` now carries a built-in action dispatcher (`runAction`/`pick`/`walk`, 6
+matches) so an event no longer depends on n8n. But the worker still returns
+before reaching it:
+
+- line 18 returns `{ok:true, processed:0, state:"disabled"}` when the
+  `automation_endpoints` row `id='n8n'` is missing, disabled, or lacks a URL or
+  secret;
+- line 25 only accepts the request when the caller presents
+  `endpoint.shared_secret`.
+
+So the internal actions do not run while n8n is unconfigured. The stated goal of
+the PR is not met; only the action bodies are.
+
+Payload defects, confirmed against the generators in the migrations:
+- `order.created` payload is `{aggregateId, customerId, paymentMethod, status}`.
+  `pick(data,"order_id","orderId","id")` finds nothing -> `skipped:"no_order_id"`,
+  no audit row. If a root `id` ever appears it is the event id, not the order id.
+- `wallet_ledger.created` reads `data.amount`/`data.uid` at the root, but
+  `enqueue_automation_inbox_event` nests them under `data.data`.
+
+### PR #280 — the claim RPC works; the branch loses the built-in actions
+
+Proven end to end on `supabase/postgres:15.8.1.060` + `postgrest:v12.2.3` with a
+real HS256 JWT:
+
+- as `service_role`: HTTP 200, four events claimed `processing`, ordered
+  payment/order -> wallet -> product, `attempts` 0 -> 1;
+- as `authenticated`: HTTP 403 `permission denied for function
+  claim_automation_inbox_events`.
+
+So `claim_automation_inbox_events` is correct and the worker can call it.
+
+Two blocking findings:
+
+1. **The branch deletes PR #281.** `feat/automation-priority-drain` was cut
+   before #281 merged, so its `index.ts` has 0 matches for
+   `runAction`/`pick`/`walk` against 6 on `main`. Merging it reverts every
+   built-in action and restores the "endpoint down means nothing runs" state.
+   It must be rebased onto `main` and the two changes recombined, not merged.
+2. `inboxLimit` goes from `ceil(limit/2)` to `limit` while the legacy queue is
+   also drained, so one invocation can now claim twice as many rows as the
+   single worker budget it was sized for.
+
+### PR #283 — the baseline cannot do what its message claims
+
+Chronological replay on a clean `supabase/postgres` image, every migration in
+filename order (`tools/replay_migrations.py --chronological`): **41 applied,
+101 failed, 142 total**. The baseline is timestamped `20261204000000`, so it
+runs last and cannot satisfy a single migration that predates it. Forcing it to
+run first (the tool's default) hides this and reports 118/23.
+
+Content: 35 `create table if not exists`, 35 `enable row level security`, and
+**0 `create policy`**. It adds tables, not access rules. A rebuilt database
+would have every baseline table closed to `authenticated`.
+
+Live catalog (read-only audit, run 47424059302): 83 public tables, 82 of which
+some migration creates, 1 uncovered (`schema_migrations`). So the 35 tables are
+real, but the coverage problem was already 82/83 — the baseline is a duplicate
+record of the current shape, not the missing 35.
+
+### Also measured, outside the three PRs
+
+- Every one of the 179 SECURITY DEFINER functions in `public`/`private` is
+  executable by PUBLIC. All of them pin `search_path`, and `anon`/
+  `authenticated` cannot CREATE in `public`, so this is hardening debt rather
+  than an open door.
+- `adjust_product_inventory` is `SECURITY DEFINER` with `search_path=public`
+  and grants EXECUTE to `anon` and `authenticated`. It checks `auth.uid()` and
+  store ownership, so anon fails at the first guard — but the grant is wrong for
+  a stock-mutating function.
+- `wallets`, `wallet_ledger`, `wallet_transactions`, `payments`,
+  `payment_providers`, `wallet_deposits`, `settlements`, `invoices`,
+  `wallet_operations` all have RLS on with 1-4 policies each, and full DML
+  granted to `anon`. RLS is what holds; the grants are the exposure if any
+  policy is ever dropped.
+
+### Verified real definitions (live, not invented)
+
+`current_user_uid()` is `select auth.jwt()->>'sub'`. It was absent from the repo
+entirely. `create_support_thread`, `complete_ai_agent_run`,
+`redeem_merchant_invite`, `ensure_driver_profile`, `driver_update_location`,
+`rls_auto_enable`, `enqueue_automation_event` are captured the same way.
+
 ## Security audit — 2026-10-03 (PR #277)
 
 Full audit of grants, RLS, RPCs, Edge Functions and client URL handling against
