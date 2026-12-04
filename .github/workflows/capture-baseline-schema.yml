@@ -18,6 +18,10 @@ on:
         description: 'Space-separated function names whose live source to print instead of the table baseline'
         type: string
         default: ''
+      audit:
+        description: 'Run the read-only catalog audit instead of capturing a baseline'
+        type: boolean
+        default: false
   # Validate the generator against the live catalog whenever it changes. Fork
   # PRs have no access to the token, so they are skipped.
   pull_request:
@@ -62,12 +66,39 @@ jobs:
             exit 1
           fi
 
+      - name: Read-only catalog audit
+        if: inputs.audit
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 tools/audit_schema.py --tables | tee /tmp/audit-tables.txt
+          echo
+          python3 tools/audit_schema.py --security | tee /tmp/audit-security.txt
+          echo
+          python3 tools/audit_schema.py --functions \
+            current_user_uid create_support_thread adjust_product_inventory \
+            rls_auto_enable wallet_credit > /tmp/audit-functions.txt
+          head -60 /tmp/audit-functions.txt
+
+      - name: Upload the audit
+        if: inputs.audit
+        uses: actions/upload-artifact@v5
+        with:
+          name: schema-audit
+          path: |
+            /tmp/audit-tables.txt
+            /tmp/audit-security.txt
+            /tmp/audit-functions.txt
+          retention-days: 7
+
       - name: List uncovered tables
+        if: ${{ !inputs.audit }}
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: python3 tools/dump_baseline_schema.py --check | tee /tmp/uncovered.txt || true
 
       - name: Generate baseline migration
+        if: ${{ !inputs.audit }}
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           FUNCTION_NAMES: ${{ inputs.functions }}
@@ -81,6 +112,7 @@ jobs:
           head -40 "$OUT_PATH"
 
       - uses: actions/upload-artifact@v5
+        if: ${{ !inputs.audit }}
         with:
           name: baseline-schema
           path: ${{ env.OUT_PATH }}
