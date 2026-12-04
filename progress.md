@@ -1923,3 +1923,63 @@ this merges, keeping only `claim_automation_inbox_events` and the `SKIP LOCKED`
 call site.
 
 PR #284 remains open, not merged, not deployed.
+
+## Phase 3 — the audit guard was still racy (2026-12-04, PR #284 + #285)
+
+Phase 2 replaced "no guard" with a SELECT then an INSERT. Reviewing it again
+showed the guard was still not atomic: it closes the *sequential* retry window
+and nothing else. Two invocations overlapping on one event — a stale claim
+reaped by `reap_stale_automation_inbox()` while the original invocation is still
+alive — both read "no row" and both insert. A claim is not idempotency, and a
+read is not a lock.
+
+### What changed
+
+| File | Change |
+|---|---|
+| `supabase/migrations/20261204220000_automation_audit_atomic_v1.sql` | new; `record_automation_audit(...)`, advisory lock, service_role only, aborts on pre-existing duplicates |
+| `supabase/functions/automation-worker/index.ts` | audit path calls the rpc; trusts `recorded` |
+| `supabase/functions/automation-worker/worker.test.ts` | 2 new assertions: rpc used, no direct insert |
+| `supabase/functions/automation-worker/check-audit-concurrency.py` | new; 22 checks on real Postgres, separate processes |
+| `supabase/functions/automation-worker/check-schema-contract.sh` | asserts the function exists; `PGHOST` mode for CI |
+| `.github/workflows/deno-checks.yml` | `audit-atomicity` job: postgres:15 service, baseline table, migration, concurrency suite |
+
+Additive only. No table, column, index, policy or grant on `audit_logs` changed.
+No existing row rewritten. The migration refuses to install if the table already
+holds a duplicate `(action, event_id)` pair, so the owner decides which row to
+keep rather than the migration destroying audit evidence.
+
+### Evidence
+
+| Check | Result |
+|---|---|
+| `check-audit-concurrency.py` (local, real processes) | PASS 22 checks |
+| same suite, advisory lock removed | FAILED 3 of 22 — `recorded=[True,True]`, 2 rows, `ids={24,25}` |
+| same suite on a DB built only by the migration | PASS 22 checks |
+| `worker.test.ts` | PASS 51 assertions |
+| `worker.test.ts` against the pre-fix `index.ts` | FAILED 2 of 51 — `[]` rpc calls, 1 direct insert |
+| `actions.test.ts` / `auth-parity.test.ts` | PASS 47 / PASS 9, 0 widened |
+| `deno check` (4 files) / `deno lint` | clean / 0 problems |
+| schema contract | all columns + function present |
+| CI `automation-worker` | success |
+| CI `audit-atomicity` | success — log shows `PASS 22 checks` |
+
+### CI failures found and fixed while doing this
+
+1. `Apply the audit migration` → `relation "public.audit_logs" does not exist`.
+   `audit_logs` predates the migration ledger, so a bare Postgres never had it.
+   The job now creates the baseline table (shape taken from `pg_dump`) first.
+2. `check-audit-concurrency.py` → `docker inspect ci-postgres` exit 1. The script
+   assumed a container; CI is a service on localhost. `PGHOST` now selects a
+   direct connection, and the non-private-address guard still refuses anything
+   that is not loopback or RFC1918.
+
+Both were caught by reading the job log, not by assuming the job was fine.
+
+### Open
+
+- PR #285 (migration only) is the database half; PR #284 (worker) depends on it
+  and must merge second.
+- Neither is applied to production, deployed, or merged.
+- `audit_logs` grants are still broad for `anon`/`authenticated` (noted in
+  Phase 2, not touched here — changing grants is a separate decision).
