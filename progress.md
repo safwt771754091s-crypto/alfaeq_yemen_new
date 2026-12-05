@@ -1715,3 +1715,420 @@ Measured live: `live tables: 82 | covered: 47 | uncovered: 35`.
 - Three search indexes (`products_name_pgroonga_idx`,
   `products_description_pgroonga_idx`, `stores_name_pgroonga_idx`) are not
   recreated. They need the `pgroonga` extension installed first.
+
+---
+
+## 2026-12-04 — automation worker: built-in actions no longer gated by the relay (PR #281 follow-up)
+
+Branch `fix/automation-internal-actions`, based on `main` at `36c7d106`.
+Scope: the four defects named in the directive. No schema change, no migration,
+no production write, nothing merged.
+
+### What was actually broken
+
+PR #281 added `runAction` to the worker but left it behind the `automation_endpoints`
+gate. The gate ran before anything else and returned early:
+
+```
+if (!endpoint?.enabled || !endpoint.endpoint_url || !endpoint.shared_secret)
+  return Response.json({ ok: true, processed: 0, state: "disabled" });
+```
+
+So with the n8n row missing or disabled the worker reported success having done
+nothing. The actions were dead code that looked alive.
+
+Three payload defects sat behind that gate and were therefore invisible:
+
+| defect | cause | effect |
+| --- | --- | --- |
+| `order.created` lost the order | `pick(data,"order_id","orderId","id")` — the order payload has `aggregateId`, and `id` in the envelope is the *event* id | `skipped:"no_order_id"`, or the event id recorded as an order id |
+| `wallet_ledger` lost the ledger | `data.amount` and `data.uid` read at the root; the row is at `data.data.record` | `skipped:"no_uid"`, amount 0 |
+| `product.*` lost the product | `pick(data,"id")` on a `{data:{record:{id}}}` payload can match the envelope's own `id` | wrong row updated |
+
+### The fix
+
+- `actions.ts` — new pure module holding payload extraction, the action dispatch
+  and the authorization decision. No I/O, so it is testable without a network.
+- `index.ts` — reads the endpoint row once, then treats it as *relay configuration
+  only*. `endpointState` (`unconfigured` / `disabled` / `configured`) and
+  `relayReachable` are reported in the response; neither can stop an action.
+- The external call is probed once per invocation and its failure never fails the
+  event. That was already the intent of #281; it is now true even when the row is
+  absent, because absence no longer short-circuits.
+- `aggregateId` is the order id for `order.created`; the envelope id is passed
+  separately as `eventId` so the two can never be confused.
+- `wallet_ledger` reads `wallet_uid` / `user_id` / `amount` from the nested
+  `data.data.record` shape the trigger actually writes.
+
+### Authorization was not weakened
+
+The requirement was to keep `shared_secret` verification. Both secrets remain
+mandatory credentials:
+
+| caller | header | secret matched |
+| --- | --- | --- |
+| database trigger, stale-claim recovery, `developer-control` | `x-alfaeq-worker-secret` | endpoint row's `shared_secret` |
+| same callers, if `ALFAEQ_AUTOMATION_WORKER_SECRET` is set | `x-alfaeq-worker-secret` | worker secret |
+| any caller | `x-alfaeq-automation-secret` | endpoint row's `shared_secret` |
+
+`auth-parity.test.ts` runs the pre-fix gate and the new gate over nine
+secret/configuration combinations and fails if any cell differs or any cell moves
+from denied to allowed. Result: **9/9 identical, 0 widened.**
+
+The honest trade-off, stated plainly: the endpoint secret is also the relay's
+credential, so "decouple" here means the *actions* no longer depend on the relay,
+not that the worker became callable without a secret. Making it callable without
+one would have been the weakening the directive forbids.
+
+### Evidence
+
+Test suites, all executed, via `./run-tests.sh`:
+
+```
+actions.test.ts        PASS 47 assertions
+auth-parity.test.ts    PASS 9 cases identical; 0 widened
+worker.test.ts         PASS 44 assertions
+```
+
+`worker.test.ts` is not a mock suite. It loads the real `index.ts` with only
+`Deno.env`/`Deno.serve` stubbed, and drives the handler with an in-memory
+PostgREST stand-in, so the worker's own claim, retry, idempotency and response
+code paths execute.
+
+The same 44 assertions were run against `main`'s worker to prove they detect the
+bugs:
+
+```
+main  : FAILED 21 of 44
+fixed : PASS   44 assertions
+```
+
+Failures on `main` included `processed: 0` with `state:"disabled"`,
+`skipped:"no_order_id"`, `skipped:"no_uid"`, a failing action reporting
+`ok:true`, and the database trigger's own header being rejected with 401.
+
+Behaviour verified through the real handler:
+
+- unconfigured / disabled / unreachable relay: event still processed, audit row written, relay never contacted (or probed exactly once).
+- a replayed event is not claimed twice; two concurrent invocations claim one row in total.
+- a failing action returns 502, increments `attempts`, sets `available_at` forward, and parks at `failed` on the tenth attempt.
+- exhausted rows (`attempts = 10`) are never candidates.
+- no secret or a wrong secret returns 401; the trigger's header still returns 200.
+
+### Schema behaviour, tested on a real Postgres
+
+PR #280's `claim_automation_inbox_events` migration was applied to a real
+Supabase Postgres 15 image and probed, because the worker depends on it:
+
+- priority: with five `product.updated` rows queued an hour earlier, `claim(2)` returned `order-1` first, then `product-1`.
+- attempts: a fresh row came back with `attempts = 1`; a row already at 10 was not returned.
+- backoff: a row with `available_at` five minutes out was not claimed.
+- bounds: `claim(0)` and `claim(51)` both raise `invalid_batch_size`.
+- concurrency: three parallel claimers over ten rows returned **10 rows with zero duplicates**.
+- privileges: `anon` and `authenticated` are refused `permission denied for function`; `service_role` without the JWT claim gets `service_role_required`.
+
+Two things that are easy to trip over, recorded so the next session does not:
+
+- the function needs `processing_at` (from `20261009120000`) and `available_at` (from `20260930201000`); on a fresh database it fails to compile without them.
+- **PR #280 would silently revert #281.** Its branch base `2e843e77` predates `3933d6be`, and its `index.ts` hunk is a full-file replacement. Merging it as-is deletes `runAction` and restores the dead-endpoint bug this change fixes. It needs rebasing, not merging.
+
+### Verification status, stated honestly
+
+| check | result |
+| --- | --- |
+| `./run-tests.sh` (3 suites) | PASS |
+| handler parses under Node type-stripping | PASS |
+| same suite against `main` | 21 failures — the tests bite |
+| SQL behaviour of the claim function | PASS on Postgres 15 |
+| live function ACLs read from the audit artifact | `wallet_credit` / `wallet_debit`: `postgres`, `service_role` only |
+| `deno check` / `deno lint` | **not run — Deno is not installed in this sandbox** |
+| deployed to Supabase | **no — production deploy needs the owner's explicit approval** |
+
+The Management API token in this sandbox is expired (`JWT could not be decoded`),
+so no live query was possible; the ACL reading above comes from the `schema-audit`
+artifact of run `47424059302`, which is live production output.
+
+### Files
+
+- `supabase/functions/automation-worker/actions.ts` (new)
+- `supabase/functions/automation-worker/actions.test.ts` (new)
+- `supabase/functions/automation-worker/worker.test.ts` (new)
+- `supabase/functions/automation-worker/auth-parity.test.ts` (new)
+- `supabase/functions/automation-worker/run-tests.sh` (new)
+- `supabase/functions/automation-worker/index.ts` (rewritten around the module)
+
+### Cost and dependencies
+
+No new dependency, no paid service, no schema change. Runtime imports are
+unchanged (`npm:@supabase/supabase-js@2`, the edge-runtime types). Tests need only
+Node >= 22 for type stripping. The function does less network work than before:
+one probe per invocation instead of one call per event.
+
+### Addendum: the schema half of the contract
+
+`worker.test.ts` uses an in-memory stand-in, which by construction accepts any
+column name, so it cannot prove the worker's SQL is valid. Two extra checks close
+that gap.
+
+`check-schema-contract.sh` (also run by `./run-tests.sh <container> <user>`)
+compares the columns the worker writes against `information_schema`:
+
+```
+ok    audit_logs insert          5/5 columns
+ok    inbox claim + result       8/8 columns
+ok    legacy queue result        6/6 columns
+```
+
+The statements the worker emits were then executed verbatim against the real
+schema, built from the production baseline plus the automation migrations:
+
+```
+order:  action='order.track'  orderId='order-live'  status='processed'
+audit:  action='automation.order.created'  order_id='order-live'
+ledger: action='ledger.audit' uid='user-live' amount=250.75 status='processed'
+audit:  target_uid='user-live' amount=250.75
+```
+
+Both `order.created` and `wallet_ledger.created` round-trip: the order id comes
+from `aggregateId`, the ledger uid and amount come from `data.data.record`, and
+both land in `audit_logs` with the fields the table actually has.
+
+### CI and the test that asserted the defect
+
+`analyze-and-test` failed on the first push. The cause was not the worker: an
+existing Dart test required the bug to stay.
+
+```dart
+// test/automation_offline_test.dart, before
+test('a disabled endpoint makes the worker a no-op instead of an error', () {
+  expect(source, contains('state: "disabled"'));
+  expect(source, contains('endpoint?.enabled'));
+});
+```
+
+That is the exact behaviour this change removes, pinned as a requirement. It was
+rewritten to assert the corrected contract — the flag gates the relay only — and
+its four assertions were checked against both revisions:
+
+```
+OLD (main):   FAIL  (all four)
+NEW (branch): PASS  (all four)
+```
+
+The second push also failed, on my own mistake: `expect` takes
+`(actual, matcher, {reason})`, and `isFalse` was passed positionally. Fixed with
+`isNot(contains(...))`. Both failures were real and both were fixed rather than
+worked around.
+
+Final state of the branch's checks:
+
+```
+analyze-and-test            success
+build-web                   success
+build-android-debug         success
+static-security             success
+contract-and-supply-chain   success
+```
+
+PR: #284. Not merged, not deployed.
+
+## Phase 2 — review of PR #284, and the Deno checks that never ran
+
+Phase 2 was a review of the branch above, not new scope. Two things came out of it:
+one real defect, and one missing check.
+
+### `deno check` and `deno lint` had never run on this worker
+
+The repository had no Deno job at all, so "the worker type-checks" was an
+assumption, not a fact. Installed Deno 2.9.8 locally and ran both for real.
+
+```
+main   : 3 findings  (no-unversioned-import 1:8, no-explicit-any 248:19, 248:20)
+branch : 4 findings  (the 3 above + no-unused-vars `audit` at 92:15)
+```
+
+All four are fixed, so the new gate starts green rather than inheriting a
+baseline:
+
+- pin the jsr specifier: `jsr:@supabase/functions-js@2/edge-runtime.d.ts`
+- `const { audit: _audit, ...result }` — the binding is destructured away on purpose
+- type the legacy queue rows (`Array<Record<string, unknown>>`,
+  `{ message: string } | null`) instead of `any`
+- `handler` in the test is `((req: Request) => Promise<Response>) | undefined`
+
+`deno check` on all four files is clean and `deno lint` reports 0 problems.
+`.github/workflows/deno-checks.yml` now runs check, lint and the three suites on
+every PR touching the worker. CI run 47432399563 shows all 7 steps executing —
+not a skipped job.
+
+### The defect the review found: a retried event ran its action twice
+
+The claim stops two workers owning one row. It does not stop one worker running
+the same row twice. If the process dies after the `audit_logs` insert and before
+the status update, `reap_stale_automation_inbox()` hands the row back after 600s
+and the retry appends a second audit row for the same event.
+
+Proven on a real Postgres schema before changing anything:
+
+```
+claim (attempts=1, processing_at aged 11 min)
+-> audit insert
+-> reap_stale_automation_inbox(600) -> 1   (status back to 'received')
+-> claim again, audit insert again
+-> DUPLICATE audit rows for ord-dup = 2
+```
+
+Both audit paths now look up `details->>event_id` first and return
+`duplicate: true` instead of writing again. Order audit rows now carry `event_id`
+so the lookup can find them. The JSON path filter was verified on real Postgres
+(hit=1, miss=0), not only in the stub.
+
+The five new assertions were run against the pre-fix file to prove they are not
+vacuous:
+
+```
+OLD: FAILED 3 of 49  (found 2) (found 2) (no duplicate flag)
+NEW: PASS 49 assertions
+```
+
+Final branch state:
+
+```
+deno check                 clean
+deno lint                  0 problems
+worker.test.ts             PASS 49 assertions
+actions.test.ts            PASS 47 assertions
+auth-parity.test.ts        PASS 9 cases identical, 0 widened
+automation-worker (CI)     success
+analyze-and-test           success
+build-web                  success
+build-android-debug        success
+static-security            success
+contract-and-supply-chain  success
+```
+
+### `feat/automation-priority-drain` (#280) must not be rebased yet
+
+Checked rather than assumed: #280 is based on `36c7d106`, the same commit as
+`main`, so it still carries the pre-fix worker — `if (!endpoint?.enabled) return`
+at line 18 (the defect this branch fixes) and no `aggregateId` handling. A trial
+rebase onto this branch conflicted in exactly those two hunks. Rebasing it now
+would reintroduce the gate and lose the order-id fix. It should be rebased after
+this merges, keeping only `claim_automation_inbox_events` and the `SKIP LOCKED`
+call site.
+
+PR #284 remains open, not merged, not deployed.
+
+## Phase 3 — the audit guard was still racy (2026-12-04, PR #284 + #285)
+
+Phase 2 replaced "no guard" with a SELECT then an INSERT. Reviewing it again
+showed the guard was still not atomic: it closes the *sequential* retry window
+and nothing else. Two invocations overlapping on one event — a stale claim
+reaped by `reap_stale_automation_inbox()` while the original invocation is still
+alive — both read "no row" and both insert. A claim is not idempotency, and a
+read is not a lock.
+
+### What changed
+
+| File | Change |
+|---|---|
+| `supabase/migrations/20261204220000_automation_audit_atomic_v1.sql` | new; `record_automation_audit(...)`, advisory lock, service_role only, aborts on pre-existing duplicates |
+| `supabase/functions/automation-worker/index.ts` | audit path calls the rpc; trusts `recorded` |
+| `supabase/functions/automation-worker/worker.test.ts` | 2 new assertions: rpc used, no direct insert |
+| `supabase/functions/automation-worker/check-audit-concurrency.py` | new; 22 checks on real Postgres, separate processes |
+| `supabase/functions/automation-worker/check-schema-contract.sh` | asserts the function exists; `PGHOST` mode for CI |
+| `.github/workflows/deno-checks.yml` | `audit-atomicity` job: postgres:15 service, baseline table, migration, concurrency suite |
+
+Additive only. No table, column, index, policy or grant on `audit_logs` changed.
+No existing row rewritten. The migration refuses to install if the table already
+holds a duplicate `(action, event_id)` pair, so the owner decides which row to
+keep rather than the migration destroying audit evidence.
+
+### Evidence
+
+| Check | Result |
+|---|---|
+| `check-audit-concurrency.py` (local, real processes) | PASS 22 checks |
+| same suite, advisory lock removed | FAILED 3 of 22 — `recorded=[True,True]`, 2 rows, `ids={24,25}` |
+| same suite on a DB built only by the migration | PASS 22 checks |
+| `worker.test.ts` | PASS 51 assertions |
+| `worker.test.ts` against the pre-fix `index.ts` | FAILED 2 of 51 — `[]` rpc calls, 1 direct insert |
+| `actions.test.ts` / `auth-parity.test.ts` | PASS 47 / PASS 9, 0 widened |
+| `deno check` (4 files) / `deno lint` | clean / 0 problems |
+| schema contract | all columns + function present |
+| CI `automation-worker` | success |
+| CI `audit-atomicity` | success — log shows `PASS 22 checks` |
+
+### CI failures found and fixed while doing this
+
+1. `Apply the audit migration` → `relation "public.audit_logs" does not exist`.
+   `audit_logs` predates the migration ledger, so a bare Postgres never had it.
+   The job now creates the baseline table (shape taken from `pg_dump`) first.
+2. `check-audit-concurrency.py` → `docker inspect ci-postgres` exit 1. The script
+   assumed a container; CI is a service on localhost. `PGHOST` now selects a
+   direct connection, and the non-private-address guard still refuses anything
+   that is not loopback or RFC1918.
+
+Both were caught by reading the job log, not by assuming the job was fine.
+
+### Open
+
+- PR #285 (migration only) is the database half; PR #284 (worker) depends on it
+  and must merge second.
+- Neither is applied to production, deployed, or merged.
+- `audit_logs` grants are still broad for `anon`/`authenticated` (noted in
+  Phase 2, not touched here — changing grants is a separate decision).
+
+## Merge to production (2026-12-04) — both PRs merged, migration applied, worker deployed
+
+Owner approved the merge. Order mattered, so it was checked before acting:
+merging a migration triggers `Apply Migrations` on push, and merging the worker
+triggers `Deploy Edge Functions`. Deploying the worker first would have shipped
+code calling a function that did not exist yet, and every audit write in the
+production queue would have failed.
+
+### Order and evidence
+
+| Step | Action | Evidence |
+|---|---|---|
+| 1 | merged PR #285 (migration only) | squash `80d53907` |
+| 2 | `Apply Migrations` on push | run `47442736670` success; log: `Changed in this push: .../20261204220000_automation_audit_atomic_v1.sql` then `Applied ...` |
+| 3 | confirmed the function landed | re-ran `mode=all`: `Already applied: .../20261204220000...` + `No migrations to apply.` The ledger row is written in the same transaction as the function, so this proves the function exists — not just that the workflow exited 0 |
+| 4 | merged PR #284 (worker) | squash `dc6aab69` |
+| 5 | `Deploy Edge Functions` on push | run `47443212201` success; log: `Deploying automation-worker`, `Deployed Functions ... automation-worker`, then `automation-worker -> HTTP 401` (correct: no worker secret) |
+
+Order was not assumed: the function was proven present in production before the
+worker that depends on it was allowed to deploy.
+
+### Post-merge verification on `main` (not on the branches)
+
+- Rebuilt a clean database from `main`'s migration + the `audit_logs` baseline,
+  ran `check-audit-concurrency.py`: **PASS 22 checks**.
+- `deno check` 2 files clean, `deno lint` clean.
+- `actions.test.ts` PASS 47, `auth-parity.test.ts` PASS 9 (0 widened),
+  `worker.test.ts` PASS 51.
+- `check-schema-contract.sh` on the full local schema: PASS, all columns plus
+  `record_automation_audit present`. (On the throwaway single-table database it
+  correctly fails — that database has no inbox tables. Not a regression.)
+- Worker rpc argument names verified character-for-character against the
+  production function signature (`p_action, p_event_id, p_details, p_source,
+  p_target_uid`). PostgREST resolves rpc arguments by name; a mismatch would
+  have failed only at runtime.
+
+### Pre-existing failure, NOT caused by this work
+
+`Supabase Preview` fails with `Remote migration versions not found in local
+migrations directory`. It fails identically on `11e391b9` and `36c7d106`, both
+before these changes, so it is a standing repo/tooling issue: the remote project
+has migration versions with no matching local file. Left alone — reconciling it
+means touching the remote ledger, which needs its own approval.
+
+### Remaining risk
+
+- The production queue's future audit writes now go through the rpc. Past rows
+  were not touched.
+- `audit_logs` grants are still broad for `anon`/`authenticated`.
+- The worker was deployed but no production event was fired as a live smoke
+  test; the audit path is covered by the real-Postgres suite instead. Triggering
+  a production event would write audit rows into live data, so it was not done
+  unilaterally.
