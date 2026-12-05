@@ -1601,3 +1601,15 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - `workflow_dispatch` inputs are NOT env vars. `APPLY_REPAIR` had to be added to the step `env:` or `--apply` would silently never run.
 - `main` keeps failing until the branch merges: the repair changes production, the file names live in git. Do not "re-repair" to fix a stale `main`.
 - `.openhands/memory/` IS tracked by git. `git checkout -f` to sync after a merge will discard local memory edits, so copy them out first.
+
+## Empty tables were a demand problem, not a defect (2026-12-05, PR #289)
+- Live snapshot (run `47561376254`, `mode: diagnose`): orders 4 ALL cancelled 2026-10-06..10-22; wallet_deposits 0; device_tokens 0; stores 1; products 3906; users 11. Nobody is transacting.
+- `payment_providers` IS DEAD CODE: no SQL, no Dart, no TS reads it. `payment-gateway` builds `enabledProviders` from env only (`PAYMENT_ENABLED_PROVIDERS`, `STRIPE_SECRET_KEY`, `PAYPAL_*`). Do not seed it and do not treat it as a blocker.
+- `public.profiles` DOES NOT EXIST. The user table is `public.users` (auth_service upsert). Assuming profiles aborted a live run with 42P01 and printed nothing.
+- `master_bank_accounts` HAS 3 ROWS, so the deposit screen already shows real accounts. The deposit path is fine; nobody has used it.
+- Push is inert BY DESIGN: `PushService.tokenProvider` is never assigned anywhere in `lib/`, and `private.push_dispatch_config` is empty so `trg_push_notification` returns early. Notifications are created and never delivered. Enabling it needs a Firebase project, which the brief forbids — an owner decision, not a bug fix.
+- `anon` holds table-level INSERT on commerce tables (default grants) though migrations only grant `authenticated`. RLS still refuses it (`wallet_deposits_insert` is `to authenticated`). Untidy, not open.
+- `smoke-critical-path` only asserts the Flutter engine boots on 3 viewports. It never signs in, carts or pays. There is NO automated checkout test against the real backend.
+- Tool: `tools/diagnose_empty_tables.py` (`mode: diagnose`). It enforces read-only itself — every statement must start with `select`, write verbs rejected before the request is built; removing the guard fails 6 tests. Uses `to_regclass` so a missing table is named instead of counted as 0.
+- TRAP: `API = os.environ.get(...)` at module level freezes the base URL, so `SUPABASE_API_BASE` set after import is ignored and tests reach production. Compute the URL in a function. `tools/apply_migrations.py` has the same shape.
+- TRAP: a verdict function that checks grants before prerequisites reports "no role holds INSERT" for a table whose real blocker is an empty prerequisite. Order checks by explanatory power.
