@@ -141,6 +141,16 @@ def table_grants(token: str, ref: str) -> dict[str, list[str]]:
     return out
 
 
+def order_breakdown(token: str, ref: str) -> list[dict]:
+    """Status counts, so 'four orders, all cancelled' can be explained."""
+    sql = (
+        "select status, count(*) as n, "
+        "min(created_at)::date as first_seen, max(created_at)::date as last_seen "
+        "from public.orders group by status order by n desc"
+    )
+    return run_sql(token, ref, sql)
+
+
 def verdict(table: str, count: int, rls: dict | None, grants: list[str], prerequisites: dict[str, int]) -> str:
     """Explain an empty table using database facts only.
 
@@ -194,6 +204,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{int(state.get('policies') or 0):3}  {writers:12} "
             f"{verdict(name, count, state, grants.get(name, []), row_counts)}"
         )
+
+    print()
+    print("orders by status:")
+    try:
+        for row in order_breakdown(token, args.ref):
+            print(f"  {str(row['status']):22} {int(row['n']):4}  {row['first_seen']} .. {row['last_seen']}")
+    except ApiError as exc:
+        print(f"  unavailable: {exc}")
 
     print()
     print("writer paths expected by the code:")
