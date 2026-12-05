@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Rebuilds the schema from supabase/migrations alone and checks out a cart.
+# Runs against an already-running Postgres (CI service container or any local
+# instance) described by the standard PG* variables. Creates no resources.
+#
+# Fails when:
+#   * the rebuild gets worse than the recorded budget below, or
+#   * checkout stops behaving correctly.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPORT="$ROOT/rebuild-report.txt"
+FAILURES="$ROOT/migration-failures.txt"
+
+# Known gaps, not regressions: migrations that call production-only functions
+# (create_support_thread, adjust_product_inventory, rls_auto_enable,
+# private.assign_order_driver, private.ensure_driver_profile) or need the
+# pgroonga extension, which stock Postgres does not ship. Lower this as those
+# get captured; never raise it to make a build pass.
+KNOWN_FAILURE_BUDGET=9
+
+psql_q() { psql -v ON_ERROR_STOP=1 -q "$@"; }
+
+COUNTS=/tmp/rebuild_counts.txt
+: > "$COUNTS"
+
+{
+  echo "== rebuilding from the repo alone =="
+  # A second run over an existing database reports already-created objects as
+  # failures, which reads as a regression. The sandbox applies files directly,
+  # so the presence of a core table is the reliable "not empty" signal.
+  if [ "$(psql -tAc "select to_regclass('public.orders') is not null" 2>/dev/null)" = "t" ]; then
+    echo "::error::this database already contains the schema; point the script at an empty database"
+    exit 1
+  fi
+  psql_q -f "$ROOT/tools/sandbox/bootstrap.sql" >/dev/null || exit 1
+  psql_q -c "alter table auth.users add column if not exists raw_app_meta_data jsonb not null default '{}'::jsonb;" >/dev/null
+  psql_q -f "$ROOT/tools/sandbox/platform_stubs.sql" >/dev/null 2>&1 || exit 1
+
+  applied=0; failed=0
+  : > "$FAILURES"
+  # Baseline first: its tables predate the ledger but its filename version is recent.
+  for f in $(ls "$ROOT"/supabase/migrations/*.sql | grep baseline) \
+           $(ls "$ROOT"/supabase/migrations/*.sql | grep -v baseline); do
+    if psql_q -f "$f" >/tmp/mig.log 2>&1; then
+      applied=$((applied + 1))
+    else
+      failed=$((failed + 1))
+      echo "$(basename "$f")|$(grep -m1 ERROR /tmp/mig.log | sed 's/psql:[^ ]* //')" >> "$FAILURES"
+    fi
+  done
+  tables=$(psql -tAc "select count(*) from information_schema.tables where table_schema='public'")
+  echo "applied=$applied failed=$failed tables=$tables"
+  echo "$applied $failed" > "$COUNTS"
+} | tee "$REPORT"
+
+read -r applied failed < "$COUNTS" 2>/dev/null || true
+if [ -z "${failed:-}" ]; then
+  echo "::error::the rebuild did not report a result; see $REPORT"
+  exit 1
+fi
+status=0
+
+if [ "${failed:-999}" -gt "$KNOWN_FAILURE_BUDGET" ]; then
+  echo "::error::rebuild regressed: $failed failing migrations, budget is $KNOWN_FAILURE_BUDGET"
+  cut -d'|' -f1,2 "$FAILURES"
+  status=1
+else
+  echo "rebuild within budget ($failed <= $KNOWN_FAILURE_BUDGET)"
+fi
+
+echo "== checkout =="
+if psql -v ON_ERROR_STOP=1 -f "$ROOT/tools/sandbox/purchase_scenario.sql" >/tmp/purchase.log 2>&1; then
+  grep -A4 "resulting order" /tmp/purchase.log | tail -3 | tee -a "$REPORT"
+  grep -A4 "stock after purchase" /tmp/purchase.log | tail -2 | tee -a "$REPORT"
+else
+  echo "::error::purchase scenario failed"
+  tail -20 /tmp/purchase.log
+  status=1
+fi
+
+echo "== failure paths =="
+if psql -f "$ROOT/tools/sandbox/failure_paths.sql" >/tmp/failpaths.log 2>&1; then
+  grep -E "PASS|FAIL" /tmp/failpaths.log | tee -a "$REPORT"
+  grep -q "^ *FAIL" /tmp/failpaths.log && status=1
+else
+  echo "::error::failure paths did not run"
+  tail -20 /tmp/failpaths.log
+  status=1
+fi
+
+echo "== client access =="
+# The purchase scenario runs as the owner, so it proves the logic, not the
+# grants. This measures what an authenticated client can really call. It is a
+# warning rather than a gate until the wrapper grant question is settled.
+blocked=$(psql -tA -f "$ROOT/tools/sandbox/client_access_probe.sql" 2>/dev/null | tr -d '[:space:]')
+echo "client-callable RPCs blocked by private grants: ${blocked:-unknown}" | tee -a "$REPORT"
+if [ -n "${blocked:-}" ] && [ "$blocked" -gt 0 ]; then
+  echo "::warning::$blocked client RPCs cannot run: their private target is not granted to authenticated"
+fi
+
+echo "== oversell race =="
+psql -q -f "$ROOT/tools/sandbox/oversell_setup.sql" >/dev/null 2>&1
+psql -v uid=11111111-1111-1111-1111-111111111111 -f "$ROOT/tools/sandbox/oversell_attempt.sql" >/tmp/b1.log 2>&1 &
+sleep 0.2
+psql -v uid=33333333-3333-3333-3333-333333333333 -f "$ROOT/tools/sandbox/oversell_attempt.sql" >/tmp/b2.log 2>&1 &
+wait
+ok_count=$(grep -l "ord_" /tmp/b1.log /tmp/b2.log 2>/dev/null | wc -l)
+rej_count=$(grep -l "insufficient stock" /tmp/b1.log /tmp/b2.log 2>/dev/null | wc -l)
+echo "orders accepted: $ok_count, rejected for stock: $rej_count (expected 1 and 1)" | tee -a "$REPORT"
+if [ "$ok_count" -ne 1 ] || [ "$rej_count" -ne 1 ]; then
+  echo "::error::oversell guard did not hold"
+  status=1
+fi
+
+exit "$status"

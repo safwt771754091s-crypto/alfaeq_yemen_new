@@ -1,0 +1,68 @@
+name: Rebuild From Repo
+
+# Proves the repo can build its own database and take an order. The migration
+# ledger is only meaningful if a fresh environment can be reconstructed from
+# supabase/migrations alone; this job fails when that stops being true.
+#
+# It runs a throwaway Postgres in the job container. Nothing hosted is touched,
+# so no Supabase credentials are needed and there is no cost.
+
+on:
+  pull_request:
+    paths:
+      - 'supabase/migrations/**'
+      - 'tools/sandbox/**'
+      - 'tools/apply_migrations.py'
+      - 'tools/dump_baseline_schema.py'
+      - '.github/workflows/rebuild-from-repo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebuild-from-repo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Postgres client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Build the schema from the repo alone
+        env:
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: bash tools/sandbox/run_ci.sh
+
+      - name: Keep the rebuild report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebuild-report
+          path: |
+            rebuild-report.txt
+            migration-failures.txt
+          if-no-files-found: ignore

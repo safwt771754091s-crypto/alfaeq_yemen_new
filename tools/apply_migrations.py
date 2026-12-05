@@ -92,6 +92,17 @@ def build_apply_sql(path: Path, digest: str) -> str:
     )
 
 
+def ordered(paths: list[Path]) -> list[Path]:
+    """Sort by version, but always apply baseline files first.
+
+    The baseline carries tables that predate the ledger. Its own version is
+    recent (it is generated from the live catalog), so a plain filename sort
+    would run it after the migrations whose foreign keys depend on those
+    tables. Baselines are therefore hoisted ahead of everything else.
+    """
+    return sorted(paths, key=lambda p: (0 if "baseline" in p.name else 1, p.name))
+
+
 def select(paths: list[Path], ledger: dict[str, str]) -> list[Path]:
     chosen: list[Path] = []
     for path in paths:
@@ -235,9 +246,9 @@ def main() -> int:
         return audit_ledger(token, ref)
 
     if args.all:
-        paths = sorted(MIGRATIONS.glob("*.sql"))
+        paths = ordered(list(MIGRATIONS.glob("*.sql")))
     else:
-        paths = [Path(p) for p in args.files]
+        paths = ordered([Path(p) for p in args.files])
         for path in paths:
             if not path.is_file():
                 print(f"::error::Missing file: {path}", file=sys.stderr)

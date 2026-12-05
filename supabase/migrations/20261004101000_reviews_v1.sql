@@ -9,9 +9,20 @@
 alter table public.reviews
   alter column id set default ('rev_' || replace(gen_random_uuid()::text, '-', ''));
 
-alter table public.reviews
-  add constraint reviews_rating_range
-  check (rating is null or (rating >= 1 and rating <= 5)) not valid;
+-- The baseline can already carry this constraint, so adding it unconditionally
+-- aborts a fresh rebuild.
+do $r$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'reviews_rating_range' and conrelid = 'public.reviews'::regclass
+  ) then
+    alter table public.reviews
+      add constraint reviews_rating_range
+      check (rating is null or (rating >= 1 and rating <= 5)) not valid;
+  end if;
+end
+$r$;
 alter table public.reviews validate constraint reviews_rating_range;
 
 -- One review per user per target.
