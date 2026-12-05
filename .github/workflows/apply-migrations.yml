@@ -81,6 +81,10 @@ jobs:
             echo "Every unapplied migration will be selected."
             exit 0
           fi
+          if [ "$MODE" = "audit" ]; then
+            echo "Read-only ledger audit; nothing will be applied."
+            exit 0
+          fi
           if [ -z "$FILES" ]; then
             echo "::error::mode=files needs the files input."
             exit 1
