@@ -110,6 +110,14 @@ def main() -> int:
     code, out = run_audit()
     check("ghost remote version is reported", "20260101000000" in out, out[-300:])
     check("ghost run still exits 0", code == 0, out[-300:])
+    check("unknown ghost name is marked not in repo", "[not in repo]" in out, out[-300:])
+
+    # A ghost whose name matches a local file was renamed after it was applied.
+    Stub.cli = Stub.cli[:-1] + [
+        {"version": "20260101000000", "name": files[0].stem.split("_", 1)[1]}
+    ]
+    code, out = run_audit()
+    check("matching ghost name is marked renamed", "[renamed]" in out, out[-300:])
 
     # A missing CLI schema must not crash the audit.
     Stub.schema_present = False

@@ -179,8 +179,15 @@ def audit_ledger(token: str, ref: str) -> int:
         absent = sorted(remote - set(by_version))
         print("\n--- CLI versions with no local file (this breaks Supabase Preview) ---")
         if absent:
+            names = {str(r["version"]): r.get("name") or "" for r in cli_rows}
+            local_stems = {p.stem.split("_", 1)[1] for p in files}
             for version in absent:
-                print(f"  {version}")
+                name = names.get(version, "")
+                # A recorded name that matches a local file means the file was
+                # renamed after it was applied; otherwise nothing was ever
+                # committed for that version.
+                mark = "renamed" if name in local_stems else "not in repo"
+                print(f"  {version}  {name}  [{mark}]")
         else:
             print("  none")
         local_only = sorted(set(by_version) - remote)
