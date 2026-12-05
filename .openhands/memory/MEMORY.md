@@ -1,4 +1,12 @@
 ## Supabase Preview fails because TWO migration ledgers were never compared (2026-12-05, PR #287)
+
+**RESOLVED 2026-12-05.** PR #287 merged as `273b739b`; `Supabase Preview` on `main` is
+**success** (app `supabase`, 16 s), all 10 checks green. Production reads 141 files /
+141 unique versions / 141 rows in BOTH ledgers, 0 orphans. The repair was
+`tools/repair_cli_ledger.py --apply` via `Apply Migrations` (`mode=repair-ledger`,
+`apply_repair=true`): 129 inserted, 86 deleted, 4 renumbered, in one transaction.
+Read the section below as the diagnosis, and "Ledger repair traps" at the end for
+what actually had to be got right.
 - `Remote migration versions not found in local migrations directory` is NOT a recent regression and NOT a credentials problem. Measured on production: `public.schema_migrations` = 141 rows for 141 files (complete, no orphans), `supabase_migrations.schema_migrations` (the CLI's own ledger, what `Supabase Preview` reads) = 98 rows, of which **86 have no file in this repo**.
 - There are two independent writers and they never reconciled: `tools/apply_migrations.py` writes `public.schema_migrations`; the Supabase CLI writes `supabase_migrations.schema_migrations`. Any future migration work must check BOTH.
 - Of the 86: **28 are renamed** (CLI recorded `20260923210636 stage4_merchant_order_transitions`, repo has `20260923160000_...sql`) and **58 never entered the repo** (`20260922000712 foundation_users`, ...). Fingerprint: CLI versions have random seconds (`19:48:57`), repo versions use round minutes (`19:00:00`).
@@ -1582,3 +1590,14 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - `claim_automation_inbox_events` needs `processing_at` (20261009120000) AND `available_at` (20260930201000) to compile. On a fresh DB apply the baseline + those two before PR #280's migration or it errors on a missing column.
 - PR #280 base `2e843e77` predates #281; its index.ts hunk is a full-file replacement, so merging as-is DELETES runAction and restores the bug. Rebase, never merge.
 - Production baseline schema (all 35 tables) lives only in PR #283 / commit eeb55424 `supabase/migrations/20261204000000_baseline_core_schema_v1.sql` — use it to check real column names instead of guessing.
+
+## Ledger repair traps (learned by doing it, 2026-12-05)
+- Duplicate versions are FATAL, not cosmetic: `insertVersionSQL` is `INSERT ... VALUES($1,$2,$3)` with NO `ON CONFLICT`, and `ApplyMigrations` runs every file `FindPendingMigrations` returns. Two files under one version = duplicate key error or a silent re-run. Four files were renumbered, keeping name and order.
+- A rename breaks OUR ledger, because `public.schema_migrations` keys on the PATH. After renumbering the file looks unapplied and gets re-run. Treat the rename as evidence and `update public.schema_migrations set filename=...` in the SAME transaction.
+- Never insert a version just because a file exists. The rule that held: insert only when BOTH ledgers record the file. Production had 0 unbacked rows, so all 129 inserts had evidence.
+- Option A ("insert the 86 ghosts") can never clear `ErrMissingLocal`: those versions ALREADY exist in the CLI ledger; the error is that they have no local FILE. Only deleting them works.
+- Predict the outcome before writing: port `FindPendingMigrations` (dual walk over sorted lists) and assert `would apply: 0`. That is what proved the renumbering was needed.
+- A test can PIN A DEFECT: `test_apply_migrations_audit.py` asserted 3 files under `20260928010000`. Fixing the defect made the test fail on correct output. When a fix removes the condition a test asserts, invert the test, do not weaken it.
+- `workflow_dispatch` inputs are NOT env vars. `APPLY_REPAIR` had to be added to the step `env:` or `--apply` would silently never run.
+- `main` keeps failing until the branch merges: the repair changes production, the file names live in git. Do not "re-repair" to fix a stale `main`.
+- `.openhands/memory/` IS tracked by git. `git checkout -f` to sync after a merge will discard local memory edits, so copy them out first.
