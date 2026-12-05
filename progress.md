@@ -2190,3 +2190,34 @@ The migration must reach production before the worker code, otherwise the worker
 calls a function that does not exist and every inbox claim fails with
 `inbox_claim_failed`. Merge this PR, let `Apply Migrations` finish, then
 `Deploy Edge Functions`.
+
+### Merged and deployed
+
+- PR #286 merged as `e6eec193`. CI on the branch was green: Flutter CI, Flutter
+  Build, build-web, build-android-debug, analyze-and-test, static-security,
+  contract-and-supply-chain, automation-worker, audit-atomicity.
+- The two new CI steps actually executed, not skipped:
+  `Apply the priority claim migration -> success` and
+  `Claim is atomic and priority ordered -> success` (Deno Checks run 47549903319).
+- `Apply Migrations` 47550936032 -> success, log line
+  `Applied supabase/migrations/20261205180000_priority_automation_inbox_claim_v1.sql`.
+- `Deploy Edge Functions` 47550936111 -> success, `Deployed ... automation-worker`,
+  post-deploy probe `automation-worker -> HTTP 401` (alive, no secret).
+- `Flutter CI`, `Flutter Build`, `Build Fresh Alfaeq Yemen Android`,
+  `Alfaeq Yemen Android Release`, `Browser QA` all success on `e6eec193`.
+
+### Remaining risk and gaps
+
+- The deploy window between the two workflows is harmless: if the worker had run
+  before the function existed, the rpc error returns 500 before any row is
+  touched, so no event is lost and no attempt is consumed.
+- Not verified against production: whether the function responds to a real
+  claim. Confirming it would claim live events away from the worker, so the
+  catalog-level proof stands in. The env `SUPABASE_ACCESS_TOKEN` is expired
+  (`JWT could not be decoded`), so a direct production query was not possible
+  from this session; the CI log is the evidence.
+- PR #280 is still open and still carries the stale worker. It should be closed
+  in favour of #286 rather than merged.
+- `Supabase Preview` is skipped on this branch (it was already failing before
+  this work on a ledger mismatch, unrelated).
+
