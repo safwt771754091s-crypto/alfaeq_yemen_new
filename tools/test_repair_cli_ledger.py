@@ -141,6 +141,11 @@ def main() -> int:
     Stub.writes = []
     code, out = run()
     check("rename is shown with its local version", "[renamed" in out, out[-400:])
+    check(
+        "rename prints the version, not its characters",
+        f"[renamed, local version {files[0].name.split('_')[0]}]" in out,
+        out[-400:],
+    )
 
     # A ledger version newer than every local file means the checkout is behind.
     Stub.ledger = [{"version": "99990101000000", "name": "future"}]

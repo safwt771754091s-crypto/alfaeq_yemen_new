@@ -91,7 +91,12 @@ def our_files(token: str, ref: str) -> set[str]:
 
 
 def build_plan(local: dict[str, list[str]], remote: dict[str, str], ours: set[str]) -> dict:
-    by_name = {VERSION_RE.match(n).group(2): v for v, names in local.items() for n in names}
+    # A local file name maps to its version. Iterate the dict items, not the key.
+    by_name: dict[str, str] = {
+        VERSION_RE.match(name).group(2): version
+        for version, names in local.items()
+        for name in names
+    }
 
     drop = sorted(set(remote) - set(local))
     renamed = [(v, remote[v], by_name[remote[v]]) for v in drop if remote[v] in by_name]
@@ -132,8 +137,8 @@ def print_plan(plan: dict, local: dict[str, list[str]], remote: dict[str, str]) 
         print("  none")
 
     print(f"\n--- rows to delete (no local file): {len(plan['drop'])} ---")
-    for version, name, versions in plan["renamed"]:
-        print(f"  {version}  {name}  [renamed, local version {', '.join(versions)}]")
+    for version, name, local_version in plan["renamed"]:
+        print(f"  {version}  {name}  [renamed, local version {local_version}]")
     for version, name in plan["unrecorded"]:
         print(f"  {version}  {name}  [not in repo]")
     if not plan["drop"]:
