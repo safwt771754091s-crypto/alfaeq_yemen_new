@@ -2317,8 +2317,28 @@ supabase_migrations.schema_migrations rows: 141
 The 86 deleted rows are records, not migrations. Re-running the tool is a no-op
 (`Ledger matches the repository.`). Nothing was dropped, and no schema changed.
 
-### Still open
+### Closed: merged and verified on `main` (2026-12-05)
 
-`main` still carries the old file names, so `Supabase Preview` on `main` keeps
-failing until this branch merges. Merging is the fix, not another repair.
+PR #287 squash-merged as `273b739b`. `Supabase Preview` on `main` reports
+**success** (app `supabase`, 16 s), and all 10 checks on that commit are green.
+
+```
+Supabase Preview: success
+analyze-and-test: success
+android-release: success
+apply: success
+build: success
+build-android-debug: success
+build-web: success
+deploy-web: success
+smoke-critical-path: success
+web-smoke: success
+```
+
+The merged diff contained no Dart change and no SQL content change: the four
+migration files were pure renames (`+0 / -0`). This was tooling, documentation,
+and file names only.
+
+`Supabase Preview` is `skipped` on pull requests and only runs on `main`, so the
+merge was the only possible proof. That is why it is recorded here.
 
