@@ -1613,3 +1613,11 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - Tool: `tools/diagnose_empty_tables.py` (`mode: diagnose`). It enforces read-only itself — every statement must start with `select`, write verbs rejected before the request is built; removing the guard fails 6 tests. Uses `to_regclass` so a missing table is named instead of counted as 0.
 - TRAP: `API = os.environ.get(...)` at module level freezes the base URL, so `SUPABASE_API_BASE` set after import is ignored and tests reach production. Compute the URL in a function. `tools/apply_migrations.py` has the same shape.
 - TRAP: a verdict function that checks grants before prerequisites reports "no role holds INSERT" for a table whose real blocker is an empty prerequisite. Order checks by explanatory power.
+
+## Rebuild from repo alone (2026-12-05, uncommitted)
+- Biggest defect was ORDERING: apply_migrations.py sorted by filename, so the 20261204 baseline ran last. Fix = hoist *baseline* first. 48/93 -> 133 applied / 9 failed.
+- 9 residual failures are NOT repo defects: 2 need pgroonga, 7 call functions whose bodies exist only in prod (create_support_thread, adjust_product_inventory, rls_auto_enable, private.assign_order_driver, private.ensure_driver_profile). Capturing them needs a valid SUPABASE_ACCESS_TOKEN (current one is dead: "JWT could not be decoded").
+- Never stub those bodies. A rebuild that passes on invented behaviour is worse than a visible failure.
+- 20260115000000_rebuild_helpers_v1.sql adds only current_user_uid (text) + private.is_platform_staff, both skip-if-exists, both sourced from live prod. Applying it to prod is a no-op.
+- Ledger keys on FILENAME, so edited applied migrations are skipped on prod forever. Verified: 0 files would run on prod.
+- CI guard: .github/workflows/rebuild-from-repo.yml + tools/sandbox/run_ci.sh (KNOWN_FAILURE_BUDGET ratchet). Never raise the budget to make a build pass.

@@ -36,3 +36,7 @@ node_modules/
 *.iml
 __pycache__/
 *.pyc
+
+# Sandbox rebuild output
+rebuild-report.txt
+migration-failures.txt
