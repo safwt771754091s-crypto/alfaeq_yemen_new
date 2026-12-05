@@ -940,16 +940,6 @@
   "status": "active"
  },
  {
-  "id": "super-990431025cc3",
-  "name": "حلاوة بنبون بطعم القهوة علب 200حبة*6علبة",
-  "price": 0.05,
-  "currency": "SAR",
-  "image": "",
-  "store_id": "store-super-alfaeq",
-  "section_id": "markets",
-  "status": "active"
- },
- {
   "id": "super-f8ebc39c6153",
   "name": "حلاوة طحينة اركان بالبندق 375جم",
   "price": 7.59,
@@ -1402,16 +1392,6 @@
  {
   "id": "super-fc9ef98430c7",
   "name": "حليب هنو أطفال بالمانجو 125مل*44حبة",
-  "price": 0.92,
-  "currency": "SAR",
-  "image": "",
-  "store_id": "store-super-alfaeq",
-  "section_id": "markets",
-  "status": "active"
- },
- {
-  "id": "super-8653f00323d6",
-  "name": "حليب هنو أطفال بالموز 125مل*44حبة",
   "price": 0.92,
   "currency": "SAR",
   "image": "",
