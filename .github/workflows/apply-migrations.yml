@@ -36,7 +36,7 @@ on:
       mode:
         description: 'all = every unapplied migration, files = only the paths below, audit = read-only ledger comparison, repair-ledger = make the CLI ledger match the repo'
         type: choice
-        options: [all, files, audit, repair-ledger]
+        options: [all, files, audit, repair-ledger, diagnose]
         default: all
       apply_repair:
         description: 'Write the repair-ledger plan (unchecked = dry run, prints the plan only)'
@@ -89,6 +89,10 @@ jobs:
             echo "Read-only ledger audit; nothing will be applied."
             exit 0
           fi
+          if [ "$MODE" = "diagnose" ]; then
+            echo "Read-only empty-table diagnosis; nothing will be written."
+            exit 0
+          fi
           if [ "$MODE" = "repair-ledger" ]; then
             echo "CLI ledger repair; prints a plan unless apply_repair is checked."
             exit 0
@@ -127,6 +131,11 @@ jobs:
 
           if [ "${MODE:-}" = "audit" ]; then
             python3 tools/apply_migrations.py --audit-ledger
+            exit 0
+          fi
+
+          if [ "${MODE:-}" = "diagnose" ]; then
+            python3 tools/diagnose_empty_tables.py
             exit 0
           fi
 

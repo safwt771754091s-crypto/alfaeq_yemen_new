@@ -27,6 +27,9 @@ jobs:
       - name: CLI ledger repair is a dry run unless asked, and needs evidence
         run: python3 tools/test_repair_cli_ledger.py
 
+      - name: Empty-table diagnosis cannot write
+        run: python3 tools/test_diagnose_empty_tables.py
+
   automation-worker:
     runs-on: ubuntu-latest
     timeout-minutes: 10
