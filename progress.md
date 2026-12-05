@@ -2342,3 +2342,61 @@ and file names only.
 `Supabase Preview` is `skipped` on pull requests and only runs on `main`, so the
 merge was the only possible proof. That is why it is recorded here.
 
+## Empty-table diagnosis (2026-12-05) — read only, nothing written
+
+Goal: explain why the commerce tables were empty, without changing anything.
+
+Tool: `tools/diagnose_empty_tables.py`, run as `workflow_dispatch` `mode: diagnose`
+(run `47561376254`, success). It enforces read-only itself: every statement must
+start with `select` and write verbs are rejected before the request is built.
+Removing that guard fails six tests, so it is a real guard and not decoration.
+
+### Live snapshot
+
+| table | rows | RLS | policies | verdict |
+|---|---|---|---|---|
+| `public.payment_providers` | 0 | on | 4 | writable, never exercised |
+| `public.wallet_deposits` | 0 | on | 3 | writable, never exercised |
+| `public.master_bank_accounts` | **3** | on | 2 | ok |
+| `public.device_tokens` | 0 | on | 1 | writable, never exercised |
+| `private.push_dispatch_config` | 0 | off | 0 | blocked: no role holds INSERT |
+| `public.orders` | 4 | on | 2 | all `cancelled`, 2026-10-06 .. 2026-10-22 |
+| `public.stores` | 1 | on | 4 | ok |
+| `public.products` | 3906 | on | 4 | ok |
+| `public.users` | 11 | on | 3 | ok |
+
+### Findings that correct earlier assumptions
+
+1. `payment_providers` is not a blocker. Nothing reads it: `payment-gateway`
+   builds `enabledProviders` from environment variables only
+   (`PAYMENT_ENABLED_PROVIDERS`, `STRIPE_SECRET_KEY`, `PAYPAL_*`). The table is
+   dead weight, not a missing seed.
+2. `master_bank_accounts` is populated (3 rows). The deposit screen therefore
+   shows real accounts. `wallet_deposits` is empty because nobody has submitted a
+   request, not because the path is broken.
+3. `public.profiles` does not exist. The first live run failed with `42P01` and
+   reported nothing. The real table is `public.users`. The tool now uses
+   `to_regclass` and names a missing table instead of counting it as zero.
+4. `anon` and `authenticated` hold table-level INSERT on every commerce table,
+   inherited from the default grants, while the migrations only grant
+   `authenticated`. RLS still closes it: `wallet_deposits_insert` is
+   `to authenticated` with `uid = auth.uid()`, so `anon` is refused by the policy.
+   Untidy, not open. Worth cleaning up, not an emergency.
+5. Push is inert by design: `PushService.tokenProvider` is never assigned anywhere
+   in `lib/`, and `private.push_dispatch_config` is empty, so
+   `trg_push_notification` returns early. Notifications are created and never
+   delivered.
+
+### What this means
+
+The platform has no users transacting. Orders stopped 2026-10-22, deposits were
+never attempted, and no device is registered. The code paths exist and are wired;
+they have never been used. That is a demand and onboarding problem, not a defect
+to patch, and no amount of seeding changes it.
+
+### Still not verified
+
+`smoke-critical-path` only proves the Flutter engine boots on three viewports. It
+never signs in, adds to cart, or pays. No automated test covers checkout against
+the real backend.
+
