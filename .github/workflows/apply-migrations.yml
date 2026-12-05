@@ -34,10 +34,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all = every unapplied migration, files = only the paths below'
+        description: 'all = every unapplied migration, files = only the paths below, audit = read-only ledger comparison, repair-ledger = make the CLI ledger match the repo'
         type: choice
-        options: [all, files]
+        options: [all, files, audit, repair-ledger]
         default: all
+      apply_repair:
+        description: 'Write the repair-ledger plan (unchecked = dry run, prints the plan only)'
+        type: boolean
+        default: false
       files:
         description: 'Space-separated migration paths (used when mode=files)'
         required: false
@@ -81,6 +85,14 @@ jobs:
             echo "Every unapplied migration will be selected."
             exit 0
           fi
+          if [ "$MODE" = "audit" ]; then
+            echo "Read-only ledger audit; nothing will be applied."
+            exit 0
+          fi
+          if [ "$MODE" = "repair-ledger" ]; then
+            echo "CLI ledger repair; prints a plan unless apply_repair is checked."
+            exit 0
+          fi
           if [ -z "$FILES" ]; then
             echo "::error::mode=files needs the files input."
             exit 1
@@ -102,6 +114,7 @@ jobs:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
           MODE: ${{ inputs.mode }}
+          APPLY_REPAIR: ${{ inputs.apply_repair }}
           FILES: ${{ inputs.files }}
           DRY_RUN: ${{ inputs.dry_run }}
           CONTINUE: ${{ inputs.continue_on_error }}
@@ -111,6 +124,20 @@ jobs:
           args=()
           if [ "${DRY_RUN:-}" = "true" ]; then args+=(--dry-run); fi
           if [ "${CONTINUE:-}" = "true" ]; then args+=(--continue-on-error); fi
+
+          if [ "${MODE:-}" = "audit" ]; then
+            python3 tools/apply_migrations.py --audit-ledger
+            exit 0
+          fi
+
+          if [ "${MODE:-}" = "repair-ledger" ]; then
+            if [ "${APPLY_REPAIR:-}" = "true" ]; then
+              python3 tools/repair_cli_ledger.py --apply
+            else
+              python3 tools/repair_cli_ledger.py
+            fi
+            exit 0
+          fi
 
           if [ "${MODE:-}" = "files" ]; then
             python3 tools/apply_migrations.py --files $FILES ${args[@]+"${args[@]}"}

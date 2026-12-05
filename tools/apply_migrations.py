@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API = "https://api.supabase.com/v1/projects/{ref}/database/query"
+API = os.environ.get("SUPABASE_API_BASE", "https://api.supabase.com") + "/v1/projects/{ref}/database/query"
 DEFAULT_REF = "esvljorjykzgrpnrxnma"
 MIGRATIONS = Path("supabase/migrations")
 
@@ -111,11 +111,102 @@ def select(paths: list[Path], ledger: dict[str, str]) -> list[Path]:
     return chosen
 
 
+def audit_ledger(token: str, ref: str) -> int:
+    """Compare the two ledgers with the files on disk. Read-only."""
+    files = sorted(MIGRATIONS.glob("*.sql"))
+    by_version: dict[str, list[str]] = {}
+    for path in files:
+        by_version.setdefault(path.name.split("_")[0], []).append(path.name)
+    duplicates = {v: names for v, names in by_version.items() if len(names) > 1}
+
+    rows = run_sql(
+        token,
+        ref,
+        "select filename from public.schema_migrations order by filename",
+    )
+    # The ledger stores the path used at apply time, e.g.
+    # "supabase/migrations/2026..._x.sql", not the bare file name.
+    recorded = {r["filename"] for r in rows}
+    known_paths = {str(path) for path in files}
+
+    cli_rows: list[dict] = []
+    has_cli = run_sql(
+        token,
+        ref,
+        "select exists (select 1 from information_schema.schemata "
+        "where schema_name = 'supabase_migrations') as present",
+    )
+    if has_cli and has_cli[0].get("present"):
+        cli_rows = run_sql(
+            token,
+            ref,
+            "select version, name from supabase_migrations.schema_migrations "
+            "order by version",
+        )
+
+    print(f"Files: {len(files)}  unique versions: {len(by_version)}")
+    print(f"public.schema_migrations rows: {len(recorded)}")
+    print(f"supabase_migrations.schema_migrations rows: {len(cli_rows)}")
+
+    if duplicates:
+        print("\n--- duplicate versions (the CLI requires them to be unique) ---")
+        for version, names in sorted(duplicates.items()):
+            print(f"  {version}")
+            for name in names:
+                print(f"    {name}")
+    else:
+        print("\n--- duplicate versions (the CLI requires them to be unique) --- none ---")
+
+    missing = sorted(
+        version
+        for version, names in by_version.items()
+        if not any(
+            f"supabase/migrations/{name}" in recorded or name in recorded
+            for name in names
+        )
+    )
+    if missing:
+        print("\n--- versions with no row in public.schema_migrations ---")
+        for version in missing:
+            print(f"  {version}  {', '.join(by_version[version])}")
+
+    unknown = sorted(recorded - known_paths)
+    if unknown:
+        print("\n--- ledger rows with no local file ---")
+        for name in unknown:
+            print(f"  {name}")
+
+    if cli_rows:
+        remote = {str(r["version"]) for r in cli_rows}
+        absent = sorted(remote - set(by_version))
+        print("\n--- CLI versions with no local file (this breaks Supabase Preview) ---")
+        if absent:
+            names = {str(r["version"]): r.get("name") or "" for r in cli_rows}
+            local_stems = {p.stem.split("_", 1)[1] for p in files}
+            for version in absent:
+                name = names.get(version, "")
+                # A recorded name that matches a local file means the file was
+                # renamed after it was applied; otherwise nothing was ever
+                # committed for that version.
+                mark = "renamed" if name in local_stems else "not in repo"
+                print(f"  {version}  {name}  [{mark}]")
+        else:
+            print("  none")
+        local_only = sorted(set(by_version) - remote)
+        print(f"\n--- local versions the CLI has not recorded: {len(local_only)} ---")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--all", action="store_true", help="every migration in the repo")
     group.add_argument("--files", nargs="+", help="explicit migration paths")
+    group.add_argument(
+        "--audit-ledger",
+        action="store_true",
+        help="read-only: compare both ledgers with the files on disk",
+    )
     parser.add_argument("--dry-run", action="store_true", help="select only")
     parser.add_argument(
         "--continue-on-error", action="store_true", help="keep going after a failure"
@@ -134,6 +225,14 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.audit_ledger:
+        try:
+            run_sql(token, ref, "select 1 as ok")
+        except ApiError as exc:
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
+        return audit_ledger(token, ref)
 
     if args.all:
         paths = sorted(MIGRATIONS.glob("*.sql"))
