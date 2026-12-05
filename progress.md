@@ -2132,3 +2132,61 @@ means touching the remote ledger, which needs its own approval.
   test; the audit path is covered by the real-Postgres suite instead. Triggering
   a production event would write audit rows into live data, so it was not done
   unilaterally.
+
+## Phase: atomic priority claim for the automation inbox
+
+### What was found
+
+PR #280 (`feat/automation-priority-drain`) carried one real improvement, the
+atomic priority-ordered claim, but its worker file was a stale copy from before
+#284 and would have re-introduced four defects already fixed on `main`:
+
+- `if (!endpoint?.enabled || !endpoint.endpoint_url || !endpoint.shared_secret)`
+  returned early, re-gating every built-in action behind the dead n8n relay.
+- `actions.ts` was deleted, taking `orderAction`/`aggregateId` with it, so
+  `order.created` lost its order id again.
+- Audits went back to a direct `audit_logs` insert, dropping the advisory-lock
+  idempotency from #284.
+- `includeLegacy` handling and `retryDelaySeconds` were reverted.
+
+Merging it as-is would have undone three merged fixes, so the branch was not
+merged. Only the migration and the claim call were taken.
+
+### What changed
+
+- `supabase/migrations/20261205180000_priority_automation_inbox_claim_v1.sql`
+  (from #280, reviewed): generated `priority` column, partial index matching the
+  claim's filter and sort, and `claim_automation_inbox_events(integer)` with
+  `FOR UPDATE SKIP LOCKED` and a `service_role` guard.
+- `supabase/functions/automation-worker/index.ts`: the inbox is claimed through
+  the rpc instead of select-then-update. The completion and failure updates are
+  now matched on `status='processing'` plus the echoed `processing_at`, so a
+  reaped claim cannot be overwritten by the worker that lost it.
+- `worker.test.ts`: the stub models the claim rpc, plus two guards asserting the
+  worker uses the rpc and no longer claims with its own update.
+- `check-claim-concurrency.py`: real-Postgres proof of ordering, atomicity under
+  8 concurrent processes, the attempt cap, the role guard, and that the plan is
+  an index-only scan.
+- `deno-checks.yml`: applies the claim migration to a CI Postgres and runs that
+  proof.
+
+### Evidence
+
+- `run-tests.sh`: actions 47, auth-parity 9, worker 53, all PASS.
+- The two new claim guards FAIL against the pre-change worker
+  (`claim: the worker no longer claims with its own update`), so they guard the
+  change rather than merely passing.
+- `check-claim-concurrency.py` on the full schema, on a fresh CI-like database,
+  and on the exact CI sequence: PASS 11 each time.
+- `check-audit-concurrency.py` on the full schema: PASS 22.
+- 4 concurrent `claim(1)` calls returned 4 distinct events.
+- `EXPLAIN` shows `Index Only Scan using automation_event_inbox_priority_claim_idx`.
+- Migration re-applied: exit 0 (idempotent).
+- `deno check index.ts actions.ts`: clean.
+
+### Merge order
+
+The migration must reach production before the worker code, otherwise the worker
+calls a function that does not exist and every inbox claim fails with
+`inbox_claim_failed`. Merge this PR, let `Apply Migrations` finish, then
+`Deploy Edge Functions`.

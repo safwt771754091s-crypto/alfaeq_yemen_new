@@ -126,6 +126,26 @@ function makeClient(store: Store) {
     // covers the worker's own logic.
     rpc: (name: string, args: Row) => {
       store.rpcCalls.push(name);
+      // Mirrors claim_automation_inbox_events(): one statement that moves the
+      // picked rows to processing, increments attempts and stamps processing_at,
+      // so the worker's later update can be matched on that timestamp.
+      if (name === "claim_automation_inbox_events") {
+        const limit = Number(args.p_limit ?? 10);
+        const picked = store.inbox
+          .filter((row) => row.status === "received" && Number(row.attempts ?? 0) < 10
+            && new Date(row.available_at ?? 0).getTime() <= Date.now())
+          .sort((a, b) => (Number(a.priority ?? 5) - Number(b.priority ?? 5))
+            || (new Date(a.available_at).getTime() - new Date(b.available_at).getTime())
+            || (String(a.event_id) < String(b.event_id) ? -1 : 1))
+          .slice(0, limit);
+        const claimedRows = picked.map((row) => {
+          row.status = "processing";
+          row.attempts = Number(row.attempts ?? 0) + 1;
+          row.processing_at = new Date().toISOString();
+          return { ...row };
+        });
+        return Promise.resolve({ data: claimedRows, error: null });
+      }
       if (name !== "record_automation_audit") {
         return Promise.resolve({ data: null, error: { message: `unexpected rpc ${name}` } });
       }
@@ -320,6 +340,21 @@ const LEDGER_DATA = {
   check("idempotency: a processed event is not claimed again", body.claimed === 0, JSON.stringify(body));
   check("idempotency: no second audit row", store.audit.length === auditAfterFirst,
     `${auditAfterFirst} -> ${store.audit.length}`);
+}
+
+// The claim must be the database's atomic function. A select-then-update here
+// would let two overlapping invocations take the same event, and a CASE-ordered
+// select cannot use an index, so money events queue behind catalog sync.
+{
+  const store = reset();
+  seedInbox(store, "order.created:order-abc:v1", "order.created", ORDER_DATA);
+  await run(store, { secret: "endpoint-secret" });
+  check("claim: the worker claims through claim_automation_inbox_events",
+    store.rpcCalls.includes("claim_automation_inbox_events"), JSON.stringify(store.rpcCalls));
+  const claimUpdate = store.updates.find((u) => u.table === "automation_event_inbox"
+    && u.patch.status === "processing");
+  check("claim: the worker no longer claims with its own update",
+    claimUpdate === undefined, JSON.stringify(claimUpdate?.filter));
 }
 
 // Two concurrent workers: the second claim must find the row already processing.
