@@ -129,6 +129,22 @@ def main() -> int:
     code, out = run_audit()
     check("unrecorded local version is listed", "no row in public.schema_migrations" in out, out[-300:])
 
+    # The ledger stores full paths. Comparing them against bare file names
+    # reported every row as an orphan.
+    Stub.ledger = [{"filename": f"supabase/migrations/{p.name}"} for p in files]
+    Stub.cli = [{"version": v, "name": "x"} for v in versions]
+    code, out = run_audit()
+    check(
+        "full-path ledger rows are not orphans",
+        "--- ledger rows with no local file ---" not in out,
+        out[-300:],
+    )
+    check(
+        "full-path ledger rows count as recorded",
+        "--- versions with no row in public.schema_migrations ---" not in out,
+        out[-300:],
+    )
+
     print()
     if failures:
         print(f"FAILED {len(failures)}: {failures}")

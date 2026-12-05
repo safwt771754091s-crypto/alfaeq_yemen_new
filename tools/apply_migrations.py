@@ -124,7 +124,10 @@ def audit_ledger(token: str, ref: str) -> int:
         ref,
         "select filename from public.schema_migrations order by filename",
     )
+    # The ledger stores the path used at apply time, e.g.
+    # "supabase/migrations/2026..._x.sql", not the bare file name.
     recorded = {r["filename"] for r in rows}
+    known_paths = {str(path) for path in files}
 
     cli_rows: list[dict] = []
     has_cli = run_sql(
@@ -155,14 +158,17 @@ def audit_ledger(token: str, ref: str) -> int:
     missing = sorted(
         version
         for version, names in by_version.items()
-        if not any(name in recorded for name in names)
+        if not any(
+            f"supabase/migrations/{name}" in recorded or name in recorded
+            for name in names
+        )
     )
     if missing:
         print("\n--- versions with no row in public.schema_migrations ---")
         for version in missing:
             print(f"  {version}  {', '.join(by_version[version])}")
 
-    unknown = sorted(recorded - {p.name for p in files})
+    unknown = sorted(recorded - known_paths)
     if unknown:
         print("\n--- ledger rows with no local file ---")
         for name in unknown:
