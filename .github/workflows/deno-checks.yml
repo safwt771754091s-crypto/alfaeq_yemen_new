@@ -117,6 +117,39 @@ jobs:
           AUDIT_TEST_PASSWORD: postgres
         run: python3 check-audit-concurrency.py postgres postgres
 
+      - name: Apply the priority claim migration
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "
+            create schema if not exists private;
+            create table if not exists public.automation_event_inbox (
+              id uuid primary key default gen_random_uuid(),
+              event_id text not null unique,
+              source text not null default 'alfaeq_yemen_new',
+              version integer not null default 1,
+              event_type text not null,
+              occurred_at timestamptz not null,
+              data jsonb not null default '{}'::jsonb,
+              received_at timestamptz not null default now(),
+              status text not null default 'received'
+                check (status in ('received','processing','processed','failed')),
+              attempts integer not null default 0,
+              last_error text,
+              processed_at timestamptz,
+              available_at timestamptz not null default now(),
+              processing_at timestamptz
+            );"
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261205180000_priority_automation_inbox_claim_v1.sql
+
+      - name: Claim is atomic and priority ordered
+        working-directory: supabase/functions/automation-worker
+        env:
+          PGHOST: localhost
+          AUDIT_TEST_PASSWORD: postgres
+        run: python3 check-claim-concurrency.py postgres
+
       - name: The audit function is service_role only
         env:
           PGPASSWORD: postgres

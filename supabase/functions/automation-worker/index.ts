@@ -210,21 +210,22 @@ Deno.serve(async (req: Request) => {
   };
   const EXTERNAL_ENDPOINT_REACHABLE = await probeEndpoint();
 
-  // New durable ingress path.
-  const { data: inboxRows, error: inboxError } = await admin.from("automation_event_inbox")
-    .select("*").eq("status", "received").lte("available_at", new Date().toISOString()).lt("attempts", MAX_ATTEMPTS)
-    .order("available_at", { ascending: true }).order("received_at", { ascending: true }).limit(Math.ceil(limit / 2));
+  // New durable ingress path. The database claims a priority-ordered batch
+  // atomically with SKIP LOCKED: selecting ids and then updating them lets two
+  // overlapping invocations take the same event, and a CASE-based order cannot
+  // use an index, so order/payment work waited behind bulk catalog sync.
+  const { data: inboxRows, error: inboxError } = await admin.rpc("claim_automation_inbox_events", {
+    p_limit: Math.ceil(limit / 2),
+  });
 
-  if (inboxError) return Response.json({ ok: false, error: "inbox_select_failed", detail: inboxError.message }, { status: 500 });
+  if (inboxError) return Response.json({ ok: false, error: "inbox_claim_failed", detail: inboxError.message }, { status: 500 });
 
   for (const event of inboxRows ?? []) {
-    const nextAttempt = (Number(event.attempts) || 0) + 1;
-    const { data: claimedRows, error: claimError } = await admin.from("automation_event_inbox")
-      .update({ status: "processing", attempts: nextAttempt, last_error: null, processing_at: new Date().toISOString() })
-      .eq("id", event.id).eq("status", "received").select("id");
-
-    const claim = interpretClaim(claimError, claimedRows);
-    if (!claim.ok) continue;
+    const nextAttempt = Number(event.attempts) || 1;
+    // The claim already moved the row to processing and stamped processing_at;
+    // both are echoed back so a late update cannot overwrite a re-claim.
+    const claimTimestamp = String(event.processing_at ?? "");
+    if (!claimTimestamp) continue;
     claimed++;
 
     const payload = {
@@ -253,7 +254,7 @@ Deno.serve(async (req: Request) => {
       await admin.from("automation_event_inbox").update({
         status: "processed", processed_at: new Date().toISOString(), last_error: null, processing_at: null,
         action, action_result: { ...result, external: external.ok ? "delivered" : "skipped" },
-      }).eq("id", event.id);
+      }).eq("id", event.id).eq("status", "processing").eq("processing_at", claimTimestamp);
       processed++;
     } catch (error) {
       const delay = retryDelaySeconds(nextAttempt);
@@ -262,7 +263,7 @@ Deno.serve(async (req: Request) => {
         available_at: new Date(Date.now() + delay * 1000).toISOString(),
         last_error: String(error).slice(0, 2000),
         processing_at: null,
-      }).eq("id", event.id);
+      }).eq("id", event.id).eq("status", "processing").eq("processing_at", claimTimestamp);
       failed++;
       errors.push({ eventId: String(event.event_id), detail: String(error).slice(0, 1000) });
     }
