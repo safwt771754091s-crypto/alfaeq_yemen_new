@@ -126,6 +126,27 @@ def main() -> int:
         sent[:400],
     )
 
+    # A renamed file: our ledger still holds the old path, so it must be updated,
+    # otherwise our own tooling would run the migration again.
+    Stub.ledger = []
+    Stub.ours = everything[:-1] + [
+        {"filename": "supabase/migrations/20200101000000_" + files[-1].name.split("_", 1)[1]}
+    ]
+    Stub.writes = []
+    code, out = run("--apply")
+    sent = "\n".join(Stub.writes)
+    check("renamed file is reported in our ledger", "rows to renumber" in out, out[-500:])
+    check(
+        "renamed file updates our ledger path",
+        f"update public.schema_migrations set filename = 'supabase/migrations/{files[-1].name}'" in sent,
+        sent[:600],
+    )
+    check(
+        "renamed file is still inserted into the CLI ledger",
+        f"'{files[-1].name.split('_')[0]}'" in sent,
+        sent[:600],
+    )
+
     # A ghost is planned for deletion, never silently kept.
     Stub.ledger = [{"version": "20200101000000", "name": "ghost"}]
     Stub.ours = everything

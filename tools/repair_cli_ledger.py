@@ -87,7 +87,25 @@ def our_files(token: str, ref: str) -> set[str]:
         return set()
     rows = run_sql(token, ref, f"select filename from {OUR_LEDGER}")
     # Our ledger stores the path, e.g. "supabase/migrations/2026..._x.sql".
-    return {str(row["filename"]).rsplit("/", 1)[-1] for row in rows}
+    return {str(row["filename"]) for row in rows}
+
+
+def plan_our_remap(ours: set[str], local: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """Paths in our ledger whose file was renamed, paired with the new path.
+
+    A renumbered migration keeps its name, so the name identifies it. Our ledger
+    keys on the path, so without this the renumbered file would look unapplied
+    and be run again.
+    """
+    paths = {f"supabase/migrations/{name}": name for names in local.values() for name in names}
+    by_name = {VERSION_RE.match(name).group(2): path for path, name in paths.items()}
+    remap = []
+    for path in sorted(ours - set(paths)):
+        name = path.rsplit("/", 1)[-1]
+        match = VERSION_RE.match(name)
+        if match and match.group(2) in by_name:
+            remap.append((path, by_name[match.group(2)]))
+    return remap
 
 
 def build_plan(local: dict[str, list[str]], remote: dict[str, str], ours: set[str]) -> dict:
@@ -104,10 +122,13 @@ def build_plan(local: dict[str, list[str]], remote: dict[str, str], ours: set[st
 
     insert = []
     unverified = []
+    # A renumbered file is still the same migration, so its old path is evidence.
+    remap = plan_our_remap(ours, local)
+    evidence = ours | {new for _, new in remap}
     for version in sorted(set(local) - set(remote)):
         files = local[version]
         # Both ledgers must agree before we call a migration applied.
-        if all(name in ours for name in files):
+        if all(f"supabase/migrations/{name}" in evidence for name in files):
             insert.append(version)
         else:
             unverified.append(version)
@@ -121,6 +142,7 @@ def build_plan(local: dict[str, list[str]], remote: dict[str, str], ours: set[st
         "duplicates": {v: n for v, n in local.items() if len(n) > 1},
         "ahead": sorted(v for v in remote if v > max(local)),
         "names": {v: local[v][0][len(v) + 1 : -4] for v in insert},
+        "remap": remap,
     }
 
 
@@ -150,6 +172,11 @@ def print_plan(plan: dict, local: dict[str, list[str]], remote: dict[str, str]) 
         for version in plan["unverified"]:
             print(f"  {version}  {', '.join(local[version])}")
 
+    if plan["remap"]:
+        print(f"\n--- rows to renumber in {OUR_LEDGER} (file renamed): {len(plan['remap'])} ---")
+        for old, new in plan["remap"]:
+            print(f"  {old} -> {new.rsplit('/', 1)[-1]}")
+
     if plan["duplicates"]:
         print(f"\n--- duplicate versions, the CLI keeps both: {len(plan['duplicates'])} ---")
         for version, names in sorted(plan["duplicates"].items()):
@@ -178,10 +205,17 @@ def apply_plan(token: str, ref: str, plan: dict) -> None:
     if plan["drop"]:
         quoted = ", ".join(f"'{v}'" for v in plan["drop"])
         statements.append(f"delete from {CLI_LEDGER} where version in ({quoted})")
+    for old, new in plan["remap"]:
+        statements.append(
+            f"update {OUR_LEDGER} set filename = '{_escape(new)}' where filename = '{_escape(old)}'"
+        )
     statements.append("commit")
 
     run_sql(token, ref, ";\n".join(statements))
-    print(f"\nApplied: {len(plan['insert'])} inserted, {len(plan['drop'])} deleted.")
+    print(
+        f"\nApplied: {len(plan['insert'])} inserted, {len(plan['drop'])} deleted, "
+        f"{len(plan['remap'])} renumbered."
+    )
 
 
 def _escape(value: str) -> str:
