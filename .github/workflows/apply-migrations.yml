@@ -34,9 +34,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all = every unapplied migration, files = only the paths below'
+        description: 'all = every unapplied migration, files = only the paths below, audit = read-only ledger comparison'
         type: choice
-        options: [all, files]
+        options: [all, files, audit]
         default: all
       files:
         description: 'Space-separated migration paths (used when mode=files)'
@@ -111,6 +111,11 @@ jobs:
           args=()
           if [ "${DRY_RUN:-}" = "true" ]; then args+=(--dry-run); fi
           if [ "${CONTINUE:-}" = "true" ]; then args+=(--continue-on-error); fi
+
+          if [ "${MODE:-}" = "audit" ]; then
+            python3 tools/apply_migrations.py --audit-ledger
+            exit 0
+          fi
 
           if [ "${MODE:-}" = "files" ]; then
             python3 tools/apply_migrations.py --files $FILES ${args[@]+"${args[@]}"}
