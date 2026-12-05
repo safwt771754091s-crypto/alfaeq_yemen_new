@@ -24,6 +24,9 @@ jobs:
       - name: Audit mode is read-only and reports the ledger gap
         run: python3 tools/test_apply_migrations_audit.py
 
+      - name: CLI ledger repair is a dry run unless asked, and needs evidence
+        run: python3 tools/test_repair_cli_ledger.py
+
   automation-worker:
     runs-on: ubuntu-latest
     timeout-minutes: 10
