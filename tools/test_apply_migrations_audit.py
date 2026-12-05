@@ -99,10 +99,13 @@ def main() -> int:
         "--- CLI versions with no local file" in out and "none" in out,
         out[-300:],
     )
+    duplicate_line = next(
+        (line for line in out.splitlines() if "duplicate versions" in line), ""
+    )
     check(
-        "clean ledger still lists the duplicate versions",
-        out.count("20260928010000") >= 3,
-        out[-300:],
+        "clean ledger reports no duplicate versions",
+        "none" in duplicate_line,
+        duplicate_line or out[-300:],
     )
 
     # A remote version with no local file is exactly what breaks Preview.

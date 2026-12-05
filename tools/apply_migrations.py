@@ -154,6 +154,8 @@ def audit_ledger(token: str, ref: str) -> int:
             print(f"  {version}")
             for name in names:
                 print(f"    {name}")
+    else:
+        print("\n--- duplicate versions (the CLI requires them to be unique) --- none ---")
 
     missing = sorted(
         version
