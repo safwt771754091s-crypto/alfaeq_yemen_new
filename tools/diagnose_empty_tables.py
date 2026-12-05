@@ -44,13 +44,13 @@ TABLES = [
     ("public", "orders", "rpc create_order / create_pending_order"),
     ("public", "stores", "merchant onboarding"),
     ("public", "products", "catalog import"),
-    ("public", "profiles", "auth trigger"),
+    ("public", "users", "auth_service upsert"),
 ]
 
 # Tables whose emptiness only matters if a prerequisite is also empty.
 PREREQUISITES = [
     ("public.wallet_deposits", "public.master_bank_accounts", "a customer has no account to transfer to"),
-    ("public.device_tokens", "public.profiles", "no signed-in user to attach a token to"),
+    ("public.device_tokens", "public.users", "no signed-in user to attach a token to"),
 ]
 
 
@@ -91,15 +91,23 @@ def run_sql(token: str, ref: str, sql: str) -> list[dict]:
 
 
 def counts(token: str, ref: str) -> dict[str, int]:
-    """Row count per table, in one query so the report is a single snapshot."""
+    """Row count per table, in one query so the report is a single snapshot.
+
+    A table that does not exist must not abort the whole report: production has
+    drifted from the repo before (public.profiles was assumed and absent), and
+    one bad name would hide every other answer. to_regclass returns null instead
+    of raising, and the caller reports the table as missing.
+    """
     parts = []
     for schema, table, _ in TABLES:
+        qualified = f"{schema}.{table}"
         parts.append(
-            f"select '{schema}.{table}' as name, "
-            f"(select count(*) from {schema}.{table}) as n"
+            f"select '{qualified}' as name, "
+            f"case when to_regclass('{qualified}') is null then null "
+            f"else (select count(*) from {qualified}) end as n"
         )
     rows = run_sql(token, ref, " union all ".join(parts))
-    return {r["name"]: int(r["n"]) for r in rows}
+    return {r["name"]: (-1 if r["n"] is None else int(r["n"])) for r in rows}
 
 
 def rls_state(token: str, ref: str) -> dict[str, dict]:
@@ -141,6 +149,8 @@ def verdict(table: str, count: int, rls: dict | None, grants: list[str], prerequ
     matters: a missing prerequisite explains the emptiness better than a grant
     that was never used.
     """
+    if count == -1:
+        return "missing: table does not exist in this database"
     if count > 0:
         return "ok: has rows"
     for target, source, _ in PREREQUISITES:
@@ -176,10 +186,11 @@ def main(argv: list[str] | None = None) -> int:
     for schema, table, writer in TABLES:
         name = f"{schema}.{table}"
         count = row_counts.get(name, -1)
+        shown = "absent" if count == -1 else str(count)
         state = rls.get(name) or {}
         writers = ",".join(grants.get(name, [])) or "-"
         print(
-            f"{name:38} {count:6}  {('on' if state.get('rls') else 'off'):4} "
+            f"{name:38} {shown:>6}  {('on' if state.get('rls') else 'off'):4} "
             f"{int(state.get('policies') or 0):3}  {writers:12} "
             f"{verdict(name, count, state, grants.get(name, []), row_counts)}"
         )

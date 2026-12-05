@@ -56,7 +56,7 @@ COUNT_ROWS = [
     {"name": "public.orders", "n": 4},
     {"name": "public.stores", "n": 1},
     {"name": "public.products", "n": 3906},
-    {"name": "public.profiles", "n": 3},
+    {"name": "public.users", "n": 3},
 ]
 
 RLS_ROWS = [
@@ -136,7 +136,7 @@ check(
 verdicts = {
     "payment_providers": diag.verdict("public.payment_providers", 0, RLS_ROWS[0], [], {}),
     "wallet_deposits": diag.verdict("public.wallet_deposits", 0, RLS_ROWS[1], ["authenticated"], {}),
-    "device_tokens": diag.verdict("public.device_tokens", 0, RLS_ROWS[2], [], {"public.profiles": 0}),
+    "device_tokens": diag.verdict("public.device_tokens", 0, RLS_ROWS[2], [], {"public.users": 0}),
     "orders": diag.verdict("public.orders", 4, RLS_ROWS[3], ["authenticated"], {}),
 }
 check("payment_providers reports no INSERT grant", "no role holds INSERT" in verdicts["payment_providers"], verdicts["payment_providers"])
@@ -144,12 +144,17 @@ check("device_tokens reports a blocked prerequisite", "prerequisite" in verdicts
 check("a populated table reports ok", verdicts["orders"].startswith("ok"), verdicts["orders"])
 
 # 4) A prerequisite that IS populated must not be blamed.
-ok_verdict = diag.verdict("public.device_tokens", 0, RLS_ROWS[2], ["authenticated"], {"public.profiles": 3})
+ok_verdict = diag.verdict("public.device_tokens", 0, RLS_ROWS[2], ["authenticated"], {"public.users": 3})
 check(
     "does not blame a populated prerequisite",
     "prerequisite" not in ok_verdict,
     ok_verdict,
 )
+
+# 4b) A table that does not exist must be named, not silently counted as zero.
+missing = diag.verdict("public.profiles", -1, None, [], {})
+check("absent table is reported as missing", missing.startswith("missing"), missing)
+check("absent table is not blamed on grants", "INSERT" not in missing, missing)
 
 # 5) Missing token fails loudly instead of printing an empty report.
 os.environ.pop("SUPABASE_ACCESS_TOKEN", None)
