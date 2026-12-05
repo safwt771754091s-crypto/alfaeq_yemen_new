@@ -2221,3 +2221,61 @@ calls a function that does not exist and every inbox claim fails with
 - `Supabase Preview` is skipped on this branch (it was already failing before
   this work on a ledger mismatch, unrelated).
 
+
+## Supabase Preview: root cause found, not yet fixed (2026-12-05)
+
+PR #287 adds `tools/apply_migrations.py --audit-ledger`. It is read-only and
+prints the divergence between the two migration ledgers. The diagnosis below is
+from its output on production (run `47553509497`), not from inference.
+
+### Two ledgers, never compared
+
+- `tools/apply_migrations.py` records each file in `public.schema_migrations`.
+  That ledger is complete: **141 rows for 141 files**.
+- `Supabase Preview` runs the Supabase CLI, which reads and writes
+  `supabase_migrations.schema_migrations`. It has **98 rows**.
+- The CLI fails with `Remote migration versions not found in local migrations
+  directory` because 86 of its 98 versions have no file in this repo.
+
+### The 86 remote-only versions split in two
+
+- **28 are renamed.** The CLI recorded a name that still exists locally, but
+  under a different version. Example: the CLI has
+  `20260923210636 stage4_merchant_order_transitions`; the repo has
+  `20260923160000_stage4_merchant_order_transitions.sql`. These were applied
+  through the CLI and later renumbered by hand.
+- **58 are not in the repo at all.** Examples:
+  `20260922000712 foundation_users`, `20260922000733
+  alfaeq_core_platform_schema`, `20260922001235
+  firebase_auth_rls_bridge_foundation`. These were applied to the remote
+  database but never committed. The CLI-created timestamps use random seconds
+  (19:48:57), while the repo uses round minutes (19:00:00), which is the
+  fingerprint of the two paths.
+
+### Second obstacle: duplicate versions
+
+Seven files share three versions, and the CLI requires versions to be unique:
+
+- `20260928010000` x3, `20260929020000` x2, `20260929030000` x2.
+
+Renaming them is not free: `public.schema_migrations` keys on the path, so a
+rename makes those files look unapplied and they would be re-run.
+
+### Why it is not fixed here
+
+Both fixes write to a ledger that describes what production already ran:
+
+- Writing the 86 missing rows into `supabase_migrations.schema_migrations`
+  asserts those migrations are applied. They are, but the assertion should be
+  the owner's.
+- Renaming seven applied files risks a re-apply.
+
+`--audit-ledger` runs in CI (`mode: audit`) because the Management API token
+exists only there. The test suite is `tools/test_apply_migrations_audit.py`;
+it was run against deliberately broken code to confirm it fails.
+
+### Evidence
+
+- `migration-tooling` job success on PR #287.
+- Audit run `47553509497` (branch `feat/migration-ledger-audit`, `mode=audit`).
+- No ledger row, no migration file, and no production data was modified.
