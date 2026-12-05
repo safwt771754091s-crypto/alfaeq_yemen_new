@@ -1621,6 +1621,101 @@ Owner action: replace `SUPABASE_SERVICE_ROLE_KEY` with the `service_role` key
 from Project Settings -> API keys. Until then the fallback covers it, and the
 stored secret is only used when its role is really `service_role`.
 
+## Baseline schema capture (PR #283)
+
+### Problem
+
+Phase-0 audit: 18 tables the client uses (`users`, `orders`, `wallets`,
+`products`, `stores`, `carts`, `chat_threads`, `chat_messages`, `drivers`,
+`media`, `notifications`, `payments`, `reviews`, `audit_logs`, …) exist in
+production but have **no `create table`** in `supabase/migrations`. Production
+works only because the schema predates the ledger; a fresh environment cannot
+be built from the repository at all.
+
+### Change
+
+- `tools/dump_baseline_schema.py` — reads `pg_catalog` through the Management
+  API and emits idempotent DDL for exactly the uncovered tables: columns,
+  sequences, PK/unique/check constraints, foreign keys, non-constraint indexes,
+  and `enable row level security`. Read-only; SELECTs only.
+- `.github/workflows/capture-baseline-schema.yml` — runs the tool and uploads
+  the SQL as an artifact. Commits nothing, applies nothing.
+- `.gitignore` — ignore `__pycache__/` and `*.pyc`.
+
+### Evidence
+
+| check | result |
+| --- | --- |
+| generator vs synthetic catalog | correct DDL; PK-backed index omitted; FK emitted after tables; sequence before table |
+| generator vs serial default | `create sequence if not exists` emitted before the table |
+| workflow YAML parse (18 files) | 0 invalid |
+| PR #283 diff vs `origin/main` | 2 files, +364 |
+
+### Not yet verified
+
+The generator has **not** been run against production. The access token in the
+sandbox is the old 53-character `AQ.Ab8…` value and `/v1/projects` returns
+`401`; the capture run (`47402009438`) has been `queued` since 18:50 with no
+runner assigned, along with every other run in the repository (6 queued, 0 in
+progress). The generated file therefore does not exist yet.
+
+Owner action: confirm GitHub Actions can start runners, then re-run
+`Capture Baseline Schema` and commit the artifact as
+`supabase/migrations/20261204000000_baseline_core_schema_v1.sql`.
+
+## Baseline schema capture — verified (PR #283)
+
+Supersedes the "not yet verified" section above.
+
+### What was actually missing
+
+`35` tables, not 18: `audit_logs automation_events automation_jobs carts
+chat_members chat_messages chat_threads delivery_events drivers
+inventory_movements invoices login_events merchant_invites
+notification_webhook_secrets notifications order_items orders payment_providers
+payments platform_automation products reviews sections security_reports
+settings settlements stores users wallet_ledger wallet_operations
+wallet_transactions wallets whatsapp_connections whatsapp_messages
+whatsapp_product_imports`.
+
+Measured live: `live tables: 82 | covered: 47 | uncovered: 35`.
+
+### Two bugs the empty-database test caught
+
+1. The capture job died with `project ref not found`. `supabase/.temp/` is
+   git-ignored, so `linked-project.json` does not exist in CI. Fixed by using
+   `vars.SUPABASE_PROJECT_REF || '<ref>'`, the convention the other workflows
+   already follow, plus a fail-fast `/v1/projects` check.
+2. The generated SQL aborted on `products_name_pgroonga_idx`: `pgroonga` is not
+   a stock extension. Fixed by installing needed extensions inside an
+   exception-guarded block and leaving out indexes whose access method is not
+   built into Postgres (they are listed in the file as comments).
+
+### Evidence
+
+| check | result |
+| --- | --- |
+| CI token check | `GET /v1/projects -> 200` |
+| capture run `47407551730` | success, 39,945-byte artifact |
+| apply to empty Postgres 16 | exit 0, `NOTICE: extension pgroonga unavailable` |
+| tables created | 35 |
+| re-apply (idempotency) | exit 0, still 35 tables, only "already exists, skipping" |
+| RLS enabled | 35 / 35 |
+| foreign keys | 16 |
+| primary keys | 97 |
+| unique constraints | 50 |
+| indexes | 85 |
+| real inserts | `users`, `wallets`, `audit_logs` (sequence `id=1`) all succeeded |
+
+### Still open
+
+- Policies and grants are deliberately not generated. A fresh project built from
+  this file has RLS **enabled with no policies**, so it is closed, not open. The
+  existing security migrations must run on top of it.
+- Three search indexes (`products_name_pgroonga_idx`,
+  `products_description_pgroonga_idx`, `stores_name_pgroonga_idx`) are not
+  recreated. They need the `pgroonga` extension installed first.
+
 ---
 
 ## 2026-12-04 — automation worker: built-in actions no longer gated by the relay (PR #281 follow-up)
