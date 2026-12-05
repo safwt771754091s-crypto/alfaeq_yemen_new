@@ -1614,10 +1614,16 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - TRAP: `API = os.environ.get(...)` at module level freezes the base URL, so `SUPABASE_API_BASE` set after import is ignored and tests reach production. Compute the URL in a function. `tools/apply_migrations.py` has the same shape.
 - TRAP: a verdict function that checks grants before prerequisites reports "no role holds INSERT" for a table whose real blocker is an empty prerequisite. Order checks by explanatory power.
 
-## Rebuild from repo alone (2026-12-05, uncommitted)
+## Rebuild from repo alone (2026-12-05, PR #291)
 - Biggest defect was ORDERING: apply_migrations.py sorted by filename, so the 20261204 baseline ran last. Fix = hoist *baseline* first. 48/93 -> 133 applied / 9 failed.
 - 9 residual failures are NOT repo defects: 2 need pgroonga, 7 call functions whose bodies exist only in prod (create_support_thread, adjust_product_inventory, rls_auto_enable, private.assign_order_driver, private.ensure_driver_profile). Capturing them needs a valid SUPABASE_ACCESS_TOKEN (current one is dead: "JWT could not be decoded").
 - Never stub those bodies. A rebuild that passes on invented behaviour is worse than a visible failure.
 - 20260115000000_rebuild_helpers_v1.sql adds only current_user_uid (text) + private.is_platform_staff, both skip-if-exists, both sourced from live prod. Applying it to prod is a no-op.
 - Ledger keys on FILENAME, so edited applied migrations are skipped on prod forever. Verified: 0 files would run on prod.
 - CI guard: .github/workflows/rebuild-from-repo.yml + tools/sandbox/run_ci.sh (KNOWN_FAILURE_BUDGET ratchet). Never raise the budget to make a build pass.
+- **28 client RPCs cannot run** (measured on the rebuilt db). `20261203003243_restrict_private_schema_client_execute_v1.sql` revokes execute on ALL private functions, then re-grants only is_platform_staff/is_master_owner/is_thread_member/is_message_member. Every public wrapper delegating to private dies at runtime: create_order, transition_order, ensure_my_wallet, settle_order, pay_mini_program, assign_order_driver... Unconfirmed on prod (token dead). Reported as a WARNING not a gate: restoring those grants widens the security surface = owner decision.
+- TRAP: sandbox bootstrap.sql created the roles but granted no privileges, so `authenticated` had NO table access and every "checkout works" test ran as superuser, bypassing RLS. Always verify with `set role authenticated` + set_config('request.jwt.claim.sub',...) — a test as postgres proves nothing about grants.
+- TRAP: run_ci.sh must refuse a non-empty db. Re-running over an existing schema reports applied migrations as failures (13 vs 9) and reads as a regression. Signal = to_regclass('public.orders') is not null; schema_migrations does NOT exist in the sandbox (only apply_migrations.py creates it).
+- TRAP: `psql -tAc -f file` is invalid; the -f is swallowed as a query. Use `psql -tA -f file`.
+- pg_proc is the arbiter for "is this function defined": a call inside a PL/pgSQL body is resolved lazily, so a missing function builds fine and fails only at runtime. tools/find_undefined_functions.py compares live bodies, not raw file text — file-wide grep gave 143 false positives (dead references replaced by later migrations) vs 6 real.
+- Legacy git branch feat/reproducible-schema-replay (commit 040462c7) holds v4/v5/v6 inventory migrations never merged: v6 defines adjust_product_inventory in full. Do NOT trust invented bodies; only export from prod.
