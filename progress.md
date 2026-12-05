@@ -2279,3 +2279,46 @@ it was run against deliberately broken code to confirm it fails.
 - `migration-tooling` job success on PR #287.
 - Audit run `47553509497` (branch `feat/migration-ledger-audit`, `mode=audit`).
 - No ledger row, no migration file, and no production data was modified.
+
+## Ledger repaired on production (2026-12-05, run `47555906879`)
+
+The owner approved the write. `tools/repair_cli_ledger.py --apply` ran through
+`Apply Migrations` (`mode=repair-ledger`, `apply_repair=true`) and finished with
+`Applied: 129 inserted, 86 deleted, 4 renumbered.` / `Ledger matches the repository.`
+
+Independent audit afterwards (`mode=audit`, run `47556071039`):
+
+```
+Files: 141  unique versions: 141
+public.schema_migrations rows: 141
+supabase_migrations.schema_migrations rows: 141
+--- CLI versions with no local file (this breaks Supabase Preview) ---
+  none
+--- local versions the CLI has not recorded: 0 ---
+```
+
+### Three risks found before writing, not after
+
+1. **Renumbering was mandatory, not cosmetic.** `insertVersionSQL` inserts with
+   no `ON CONFLICT`, so a second file under a recorded version fails the run.
+   `ApplyMigrations` also applies every file `FindPendingMigrations` returns,
+   including the duplicate that shares a recorded version. Four files were
+   renumbered; a port of the CLI algorithm now predicts `would apply: 0`.
+2. **A renumbered file loses its own evidence.** `public.schema_migrations`
+   keys on the path, so the old path no longer matched and the file looked
+   unapplied. The plan now treats a rename as evidence and updates our ledger
+   in the same transaction.
+3. **The evidence rule.** A version is inserted only when both ledgers record
+   the file. A version only one ledger knows about is printed and left alone.
+   Production had 0 such rows, so all 129 inserts were backed.
+
+### Why this is safe to reverse
+
+The 86 deleted rows are records, not migrations. Re-running the tool is a no-op
+(`Ledger matches the repository.`). Nothing was dropped, and no schema changed.
+
+### Still open
+
+`main` still carries the old file names, so `Supabase Preview` on `main` keeps
+failing until this branch merges. Merging is the fix, not another repair.
+
