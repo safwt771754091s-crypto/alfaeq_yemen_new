@@ -2400,3 +2400,46 @@ to patch, and no amount of seeding changes it.
 never signs in, adds to cart, or pays. No automated test covers checkout against
 the real backend.
 
+## 2026-12-08 — Production grant audit (read-only)
+
+Chosen path: diagnose production before changing anything. Nothing was written
+to production, no migration was added, no permission was widened.
+
+New, read-only:
+- `tools/diagnose_private_grants.py` asks the live catalog which public wrappers
+  a client can reach but cannot run, and checks eight critical paths. Every
+  statement is a SELECT and the guard enforces that.
+- `tools/test_diagnose_private_grants.py` holds 12 tests.
+- `.github/workflows/diagnose-private-grants.yml` runs it on the PR and on
+  demand. `workflow_dispatch` alone was not enough: it only runs from the
+  default branch, so the tool could not be exercised before merge.
+
+Measured on production (run 48166026823):
+
+    client-callable RPCs that fail on a private grant: 17
+    not affected, SECURITY DEFINER: 14
+    create_order: BROKEN      create_order_paid: ok
+    transition_order: BROKEN  create_pending_order: ok
+    ensure_my_wallet: BROKEN  pay_mini_program: ok
+    settle_order: BROKEN
+    assign_order_driver: BROKEN
+
+Root cause: `20261203003243_restrict_private_schema_client_execute_v1.sql`
+revokes EXECUTE on every `private` function and re-grants only four read
+helpers. All application logic lives in `private`. It also runs after
+`20261004050000_fix_order_and_driver_private_grants_v1.sql`, so that earlier fix
+is undone.
+
+Corrections made to my own earlier figure (28 -> 17), each proved not assumed:
+1. SECURITY DEFINER wrappers still work. Proved on a throwaway database: an
+   invoker wrapper over an ungranted private function fails with permission
+   denied, while the identical definer wrapper returns ok.
+2. Overloads. `private.create_order_internal` has several arities and one is
+   granted, so matching by name accused a working wrapper.
+3. The fallback project ref was stale (15 characters against the live 20),
+   which failed the first production run with "Invalid project ref". A test now
+   asserts the fallbacks agree with the workflow known to work.
+
+Not done, deliberately: no fix applied. Widening grants is a security decision
+and needs the owner's explicit approval.
+
