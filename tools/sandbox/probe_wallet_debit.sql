@@ -44,14 +44,42 @@ as $$ select private.wallet_debit_internal(p_amount,p_currency,p_idempotency_key
 revoke execute on function public.wallet_debit(numeric,text,text,text,text) from public, anon, authenticated;
 grant  execute on function public.wallet_debit(numeric,text,text,text,text) to service_role;
 
-\echo '=== after the 20261004 minting revoke'
-select has_function_privilege('authenticated','public.wallet_debit(numeric,text,text,text,text)','execute')
-  as authenticated_can_execute;
-
 -- Step 2: the 20261203 hardening, then the repair that re-granted the internals.
 revoke execute on all functions in schema private from public, anon, authenticated;
 grant execute on function private.wallet_debit_internal(numeric,text,text,text,text) to authenticated;
+-- Production also has this for the server path; the repair above only touched
+-- authenticated, so mirror what the live database actually has.
+grant execute on function private.wallet_debit_internal(numeric,text,text,text,text) to service_role;
 
-\echo '=== after the hardening and the repair'
+\echo '=== A: after the migrations in this repo'
 select has_function_privilege('authenticated','public.wallet_debit(numeric,text,text,text,text)','execute')
   as authenticated_can_execute;
+
+-- Step 3: the out-of-band grant measured on production. No migration in this
+-- repo contains it, so it was applied by hand. This is the step that reopened
+-- the hole, and the repo cannot explain it.
+grant execute on function public.wallet_debit(numeric,text,text,text,text) to anon, authenticated;
+
+\echo '=== B: after the out-of-band grant (matches the production ACL)'
+select has_function_privilege('authenticated','public.wallet_debit(numeric,text,text,text,text)','execute')
+  as authenticated_can_execute,
+       has_function_privilege('anon','public.wallet_debit(numeric,text,text,text,text)','execute')
+  as anon_can_execute;
+
+-- Step 4: the fix under review.
+revoke execute on function public.wallet_debit(numeric,text,text,text,text)
+  from public, anon, authenticated;
+grant execute on function public.wallet_debit(numeric,text,text,text,text) to service_role;
+
+\echo '=== C: after 20261209020000_close_public_wallet_debit_v1'
+select has_function_privilege('authenticated','public.wallet_debit(numeric,text,text,text,text)','execute')
+  as authenticated_can_execute,
+       has_function_privilege('anon','public.wallet_debit(numeric,text,text,text,text)','execute')
+  as anon_can_execute,
+       has_function_privilege('service_role','public.wallet_debit(numeric,text,text,text,text)','execute')
+  as service_role_can_execute;
+
+-- The server path must survive: checkout still debits through this internal.
+\echo '=== D: the server path still works'
+select has_function_privilege('service_role','private.wallet_debit_internal(numeric,text,text,text,text)','execute')
+  as service_role_can_execute_internal;

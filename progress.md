@@ -2443,3 +2443,82 @@ Corrections made to my own earlier figure (28 -> 17), each proved not assumed:
 Not done, deliberately: no fix applied. Widening grants is a security decision
 and needs the owner's explicit approval.
 
+## 2026-12-09 — the money path: `public.wallet_debit` is open in production
+
+### What I checked
+Production ACL, read through `tools/diagnose_private_grants.py`:
+
+```
+wallet_credit  closed  acl=postgres=X/postgres | service_role=X/postgres
+wallet_debit   OPEN    acl=postgres=X/postgres | service_role=X/postgres
+                             | anon=X/postgres | authenticated=X/postgres
+```
+
+The client-blocked count is now **0**. The grant outage from the entry above is
+over, so the remaining defect is the opposite one: a closed path was reopened.
+
+### Root cause, proved not assumed
+The first explanation I wrote was wrong. I claimed
+`20261203003243_restrict_private_schema_client_execute_v1` stripped the grant
+and the repair restored it. Replaying the chain on a throwaway Postgres 15 shows
+it does not:
+
+```
+=== A: after the migrations in this repo
+ authenticated_can_execute = f
+```
+
+So the repo cannot explain the production ACL. Two facts settle where it came
+from:
+
+1. `main` contains neither `20261209010000_restore_...` nor this fix, yet
+   production carries their effect. The grant was applied by hand, outside CI.
+2. `wallet_credit` still has only `postgres` and `service_role`, so the
+   hand-applied change touched `wallet_debit` alone. A blanket grant would have
+   hit both.
+
+`20261209010000_restore_authenticated_private_invoker_targets_v1` also grants
+`authenticated` EXECUTE on `private.wallet_debit_internal`, which directly
+undoes `20261120010000_security_audit_hardening_v1`.
+
+### Is it exploitable
+Debit cannot mint balance: the body checks `auth.uid()`, requires a positive
+amount, and refuses when `available_balance < p_amount`. It is still not
+client-callable, because it books a `debit` row under a caller-chosen
+`idempotency_key` and `reference_type`. A client can write arbitrary ledger
+entries and desynchronise `wallet_ledger` from the orders meant to justify them.
+`anon` holding it is worse: unauthenticated callers reach the same path.
+
+### Fix
+`supabase/migrations/20261209020000_close_public_wallet_debit_v1.sql`
+
+- revoke EXECUTE on `public.wallet_debit` from `public, anon, authenticated`
+- revoke EXECUTE on `private.wallet_debit_internal` from the same roles
+- grant both to `service_role` only
+
+Safe to revoke the internal: the Flutter client has **0** call sites for either
+name, and every caller is SECURITY DEFINER (`create_order_paid`,
+`create_pending_order`, `pay_mini_program`, refund and settlement paths), so it
+runs as the owner and never consults the caller's grant.
+
+### Evidence
+Applied the real migration file to a throwaway `postgres:15` primed with the
+production ACL:
+
+```
+wallet_debit          | anon f | authenticated f | service_role t
+wallet_debit_internal | anon f | authenticated f | service_role t
+```
+
+`tools/test_diagnose_private_grants.py`: 16 tests OK. Two are new and pin the
+guard both ways (an open money path fails the run, a closed one passes). The
+diagnostic now prints the ACL beside each verdict, because the boolean alone
+sent me down the wrong root cause.
+
+### Not done, deliberately
+- Not merged. `apply-migrations.yml` runs on **push to main** and applies changed
+  migrations to the live database, so merging deploys. Deploying needs the
+  owner's explicit approval.
+- `private.driver_update_location` exists in production and in no migration.
+  Unresolved drift, recorded rather than guessed at.
+
