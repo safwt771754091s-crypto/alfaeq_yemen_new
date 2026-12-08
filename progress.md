@@ -2546,3 +2546,43 @@ sent me down the wrong root cause.
   Fixing them means granting 13 more internals; that is the original security
   decision and it is still the owner's to make.
 
+
+## Phase: production release for live deposit/purchase/delivery test (2026-12-08)
+
+**Decision change.** Earlier I reported 13 blocked client RPCs. That count was
+wrong for the production decision: 12 of the 13 are SECURITY DEFINER and work.
+The real figure is 15 broken in a clean rebuild, and `20261209010000` is what
+fixes them. Deleting that migration (my first instinct) raised the count to 15,
+so it was restored. What was removed is only its
+`private.wallet_debit_internal` grant, which re-armed the debit path that
+`20261209020000` closes in the same deploy. `create_order_paid` is SECURITY
+DEFINER, so it needs no caller grant.
+
+**Evidence (clean rebuild, postgres:15, repo alone):**
+```
+applied=135 failed=9 tables=82
+rebuild within budget (9 <= 9)
+client-callable RPCs blocked by private grants: 1   (list_couriers, by design)
+authenticated can create an order, open a wallet and file a deposit
+orders accepted: 1, rejected for stock: 1 (expected 1 and 1)
+0 ::error lines
+```
+
+**Grants after rebuild:** wallet_debit anon=f authenticated=f service_role=t;
+wallet_credit same; create_order / assign_order_driver / transition_order /
+create_order_paid / wallet_deposit_create / wallet_deposit_decide = authenticated ok.
+
+**Two broken tests fixed, not papered over:**
+- `purchase_scenario.sql` only set request.jwt.claim.* and ran as postgres, so it
+  passed with every grant wrong. Added `client_role_check.sql`, which does
+  `set local role authenticated` and is now a CI gate.
+- The sandbox stubbed `auth.uid()` without granting it to the API roles, so every
+  definer function failed locally with "permission denied for schema auth".
+  Granted in `bootstrap.sql`.
+
+**Gate proven to bite:** revoking the create_order_internal grant makes the new
+check fail with `permission denied for function create_order_internal`.
+
+**Production state before deploy:** 0 broken client RPCs, all 8 critical paths ok,
+`wallet_debit` OPEN to anon+authenticated (hand-granted out of band, not by any
+migration in the repo).

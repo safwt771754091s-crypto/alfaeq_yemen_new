@@ -42,6 +42,12 @@ create or replace function auth.uid() returns uuid
 language sql stable
 as $fn$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $fn$;
 
+-- Supabase ships these with EXECUTE granted to the API roles. Without the grants
+-- every SECURITY DEFINER function that reads auth.uid() fails locally with
+-- "permission denied for schema auth", which looks like a broken migration.
+grant usage on schema auth to anon, authenticated, service_role;
+grant execute on function auth.uid() to anon, authenticated, service_role;
+
 create or replace function auth.role() returns text
 language sql stable
 as $fn$ select nullif(current_setting('request.jwt.claim.role', true), '')::text $fn$;

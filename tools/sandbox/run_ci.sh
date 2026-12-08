@@ -91,12 +91,28 @@ fi
 
 echo "== client access =="
 # The purchase scenario runs as the owner, so it proves the logic, not the
-# grants. This measures what an authenticated client can really call. It is a
-# warning rather than a gate until the wrapper grant question is settled.
+# grants. This measures what an authenticated client can really call.
 blocked=$(psql -tA -f "$ROOT/tools/sandbox/client_access_probe.sql" 2>/dev/null | tr -d '[:space:]')
 echo "client-callable RPCs blocked by private grants: ${blocked:-unknown}" | tee -a "$REPORT"
 if [ -n "${blocked:-}" ] && [ "$blocked" -gt 0 ]; then
   echo "::warning::$blocked client RPCs cannot run: their private target is not granted to authenticated"
+fi
+
+echo "== client role checkout =="
+# Same paths as a real client: SET ROLE authenticated, so a missing grant fails
+# here instead of in production.
+if psql -f "$ROOT/tools/sandbox/client_role_check.sql" >/tmp/clientrole.log 2>&1; then
+  if grep -qE "ord_[a-f0-9]{16}" /tmp/clientrole.log && grep -q "pending" /tmp/clientrole.log; then
+    echo "authenticated can create an order, open a wallet and file a deposit" | tee -a "$REPORT"
+  else
+    echo "::error::client role checkout returned no order or no pending deposit"
+    tail -20 /tmp/clientrole.log
+    status=1
+  fi
+else
+  echo "::error::client role checkout failed"
+  grep -E "ERROR" /tmp/clientrole.log | head -5
+  status=1
 fi
 
 echo "== oversell race =="
