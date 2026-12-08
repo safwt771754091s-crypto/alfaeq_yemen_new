@@ -150,6 +150,24 @@ order by 1, 2
 """
 
 
+# Money-minting paths. A migration closed these deliberately; the report has to
+# keep saying so, because a later blanket grant would silently reopen them.
+SENSITIVE = ("wallet_credit", "wallet_debit")
+
+SENSITIVE_SQL = """
+select p.proname,
+       pg_get_function_identity_arguments(p.oid) as args,
+       has_function_privilege('anon', p.oid, 'execute') as anon_can_execute,
+       has_function_privilege('authenticated', p.oid, 'execute') as authenticated_can_execute,
+       coalesce(array_to_string(p.proacl, ' | '), '(default: PUBLIC)') as acl
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public'
+  and p.proname = any(%s)
+order by 1, 2
+"""
+
+
 def literal_list(names: tuple[str, ...]) -> str:
     return "array[" + ",".join("'" + n.replace("'", "''") + "'" for n in names) + "]::text[]"
 
@@ -192,13 +210,15 @@ def main() -> int:
         blocked = run_sql(token, args.ref, BLOCKED_SQL)
         critical = run_sql(token, args.ref, EXISTS_SQL.replace("%s", literal_list(CRITICAL)))
         server_blocked = run_sql(token, args.ref, SERVER_SQL)
+        sensitive = run_sql(token, args.ref, SENSITIVE_SQL.replace("%s", literal_list(SENSITIVE)))
     except ApiError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
 
     if args.json:
         print(json.dumps(
-            {"blocked": blocked, "critical": critical, "server_blocked": server_blocked},
+            {"blocked": blocked, "critical": critical, "server_blocked": server_blocked,
+             "sensitive": sensitive},
             indent=2,
         ))
         return 0
@@ -240,6 +260,16 @@ def main() -> int:
             print(f"  private.{name}")
     else:
         print("targets that are NOT security definer (do not grant): 0")
+
+    print()
+    if sensitive:
+        print("money-minting wrappers:")
+        for row in sensitive:
+            leak = row["anon_can_execute"] or row["authenticated_can_execute"]
+            state = "OPEN" if leak else "closed"
+            print(f"  {row['proname']}({row['args']}): {state}")
+    else:
+        print("money-minting wrappers: MISSING")
 
     print()
     print("critical paths:")

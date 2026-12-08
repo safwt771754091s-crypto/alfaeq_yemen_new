@@ -42,7 +42,7 @@ class ReadOnlyGuardTest(unittest.TestCase):
 
 class CountingTest(unittest.TestCase):
     def run_main(self, blocked, critical):
-        with mock.patch.object(diag, "run_sql", side_effect=[blocked, critical, []]), \
+        with mock.patch.object(diag, "run_sql", side_effect=[blocked, critical, [], []]), \
              mock.patch.object(sys, "argv", ["diag"]), \
              mock.patch.dict("os.environ", {"SUPABASE_ACCESS_TOKEN": "t"}):
             buffer = io.StringIO()
@@ -123,7 +123,7 @@ class CountingTest(unittest.TestCase):
         # service_role losing EXECUTE breaks edge functions and triggers even
         # when no customer is involved, so it must not be folded into the
         # client count or hidden behind it.
-        with mock.patch.object(diag, "run_sql", side_effect=[[], [], [{"proname": "settle_order_to_merchant", "args": "p_order_id text"}]]), \
+        with mock.patch.object(diag, "run_sql", side_effect=[[], [], [{"proname": "settle_order_to_merchant", "args": "p_order_id text"}], []]), \
              mock.patch.object(sys, "argv", ["diag"]), \
              mock.patch.dict("os.environ", {"SUPABASE_ACCESS_TOKEN": "t"}):
             buffer = io.StringIO()
