@@ -87,6 +87,7 @@ select distinct
   pu.proname as wrapper,
   pg_get_function_identity_arguments(pu.oid) as args,
   pd.proname as blocked_target,
+  pd.prosecdef as target_security_definer,
   pu.prosecdef as security_definer,
   (
     select count(*)
@@ -204,6 +205,16 @@ def main() -> int:
 
     broken, masked, covered = classify(blocked)
 
+    # A wrapper over a SECURITY DEFINER target is safe to grant: the target runs
+    # as its owner and checks identity itself, so EXECUTE adds no reach. A
+    # wrapper over an INVOKER target is not safe, because the caller would then
+    # run the body with their own privileges.
+    invoker_targets = sorted({
+        row["blocked_target"]
+        for row in blocked
+        if not row.get("target_security_definer")
+    })
+
     print(f"client-callable RPCs that fail on a private grant: {len(broken)}")
     for (name, args_), targets in sorted(broken.items()):
         print(f"  {name}({args_}) -> {', '.join('private.' + t for t in targets)}")
@@ -219,6 +230,16 @@ def main() -> int:
         print(f"not affected, a granted overload exists: {len(covered)}")
         for (name, _args), targets in sorted(covered.items()):
             print(f"  {name} -> {', '.join('private.' + t for t in targets)}")
+
+    # Anything listed here cannot be fixed by granting EXECUTE: the wrapper would
+    # run the private body with the caller's own privileges.
+    print()
+    if invoker_targets:
+        print(f"targets that are NOT security definer (do not grant): {len(invoker_targets)}")
+        for name in invoker_targets:
+            print(f"  private.{name}")
+    else:
+        print("targets that are NOT security definer (do not grant): 0")
 
     print()
     print("critical paths:")

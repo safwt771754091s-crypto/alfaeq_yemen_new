@@ -52,8 +52,8 @@ class CountingTest(unittest.TestCase):
 
     def test_one_wrapper_calling_two_blocked_functions_counts_once(self):
         blocked = [
-            {"wrapper": "create_order", "args": "", "blocked_target": "a", "callable_by": ["authenticated"], "reachable_overloads": 0},
-            {"wrapper": "create_order", "args": "", "blocked_target": "b", "callable_by": ["authenticated"], "reachable_overloads": 0},
+            {"wrapper": "create_order", "args": "", "blocked_target": "a", "callable_by": ["authenticated"], "reachable_overloads": 0, "target_security_definer": True},
+            {"wrapper": "create_order", "args": "", "blocked_target": "b", "callable_by": ["authenticated"], "reachable_overloads": 0, "target_security_definer": True},
         ]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         code, out = self.run_main(blocked, critical)
@@ -63,7 +63,7 @@ class CountingTest(unittest.TestCase):
         self.assertIn("private.b", out)
 
     def test_critical_path_is_reported_blocked(self):
-        blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"], "reachable_overloads": 0}]
+        blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"], "reachable_overloads": 0, "target_security_definer": True}]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main(blocked, critical)
         self.assertIn("create_order: BROKEN", out)
@@ -83,7 +83,7 @@ class CountingTest(unittest.TestCase):
         # outage and bury the entry points that really fail.
         blocked = [
             {"wrapper": "create_order_paid", "args": "", "blocked_target": "x",
-             "callable_by": ["authenticated"], "security_definer": True, "reachable_overloads": 0},
+             "callable_by": ["authenticated"], "security_definer": True, "reachable_overloads": 0, "target_security_definer": True},
         ]
         critical = [{"proname": "create_order_paid", "authenticated_can_execute": True, "security_definer": True}]
         _, out = self.run_main(blocked, critical)
@@ -97,13 +97,27 @@ class CountingTest(unittest.TestCase):
         # entry point as broken.
         blocked = [
             {"wrapper": "create_order", "args": "", "blocked_target": "create_order_internal",
-             "callable_by": ["authenticated"], "security_definer": False, "reachable_overloads": 1},
+             "callable_by": ["authenticated"], "security_definer": False, "reachable_overloads": 1, "target_security_definer": True},
         ]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main(blocked, critical)
         self.assertIn("fail on a private grant: 0", out)
         self.assertIn("not affected, a granted overload exists: 1", out)
         self.assertIn("create_order: ok", out)
+
+    def test_invoker_target_is_flagged_as_unsafe_to_grant(self):
+        # Granting EXECUTE on a wrapper whose target is SECURITY INVOKER would
+        # run the private body with the caller's own privileges, which is how
+        # the wallet minting hole happened. The report must name it.
+        blocked = [
+            {"wrapper": "wallet_credit", "args": "", "blocked_target": "wallet_credit_internal",
+             "callable_by": ["authenticated"], "security_definer": False,
+             "reachable_overloads": 0, "target_security_definer": False},
+        ]
+        critical = []
+        _, out = self.run_main(blocked, critical)
+        self.assertIn("targets that are NOT security definer (do not grant): 1", out)
+        self.assertIn("private.wallet_credit_internal", out)
 
     def test_server_outage_is_reported_separately_from_the_client_one(self):
         # service_role losing EXECUTE breaks edge functions and triggers even
