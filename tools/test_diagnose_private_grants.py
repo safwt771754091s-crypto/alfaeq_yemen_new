@@ -60,7 +60,7 @@ class CountingTest(unittest.TestCase):
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         code, out = self.run_main(blocked, critical)
         self.assertEqual(code, 0)
-        self.assertIn("blocked by private grants: 1", out)
+        self.assertIn("fail on a private grant: 1", out)
         self.assertIn("private.a", out)
         self.assertIn("private.b", out)
 
@@ -68,7 +68,7 @@ class CountingTest(unittest.TestCase):
         blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"]}]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main(blocked, critical)
-        self.assertIn("create_order: BLOCKED", out)
+        self.assertIn("create_order: BROKEN", out)
 
     def test_absent_critical_function_is_named(self):
         _, out = self.run_main([], [])
@@ -78,6 +78,20 @@ class CountingTest(unittest.TestCase):
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main([], critical)
         self.assertIn("create_order: ok", out)
+
+    def test_security_definer_wrapper_is_not_reported_broken(self):
+        # A SECURITY DEFINER wrapper runs as its owner, so a missing grant on
+        # the private target does not stop it. Counting it would overstate the
+        # outage and bury the entry points that really fail.
+        blocked = [
+            {"wrapper": "create_order_paid", "args": "", "blocked_target": "x",
+             "callable_by": ["authenticated"], "security_definer": True},
+        ]
+        critical = [{"proname": "create_order_paid", "authenticated_can_execute": True, "security_definer": True}]
+        _, out = self.run_main(blocked, critical)
+        self.assertIn("fail on a private grant: 0", out)
+        self.assertIn("not affected (SECURITY DEFINER): 1", out)
+        self.assertIn("create_order_paid: ok", out)
 
 
 class ProjectRefTest(unittest.TestCase):

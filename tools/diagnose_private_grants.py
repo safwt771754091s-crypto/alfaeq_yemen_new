@@ -82,6 +82,7 @@ select distinct
   pu.proname as wrapper,
   pg_get_function_identity_arguments(pu.oid) as args,
   pd.proname as blocked_target,
+  pu.prosecdef as security_definer,
   array_remove(array[
     case when has_function_privilege('anon', pu.oid, 'execute') then 'anon' end,
     case when has_function_privilege('authenticated', pu.oid, 'execute') then 'authenticated' end
@@ -154,14 +155,26 @@ def main() -> int:
     # One wrapper can reference several blocked private functions, so rows and
     # wrappers differ. The count that matters to a customer is the number of
     # entry points that fail, not the number of broken edges.
-    wrappers: dict[tuple[str, str], list[str]] = {}
+    #
+    # A SECURITY DEFINER wrapper runs with the owner's privileges, so a missing
+    # grant on the private target does not stop it. Reporting those as broken
+    # would overstate the outage and hide the ones that really fail.
+    broken: dict[tuple[str, str], list[str]] = {}
+    masked: dict[tuple[str, str], list[str]] = {}
     for row in blocked:
         key = (row["wrapper"], row.get("args") or "")
-        wrappers.setdefault(key, []).append(row["blocked_target"])
+        bucket = masked if row.get("security_definer") else broken
+        bucket.setdefault(key, []).append(row["blocked_target"])
 
-    print(f"client-callable RPCs blocked by private grants: {len(wrappers)}")
-    for (name, args), targets in sorted(wrappers.items()):
+    print(f"client-callable RPCs that fail on a private grant: {len(broken)}")
+    for (name, args), targets in sorted(broken.items()):
         print(f"  {name}({args}) -> {', '.join('private.' + t for t in targets)}")
+
+    if masked:
+        print()
+        print(f"not affected (SECURITY DEFINER): {len(masked)}")
+        for (name, _args), targets in sorted(masked.items()):
+            print(f"  {name} -> {', '.join('private.' + t for t in targets)}")
 
     print()
     print("critical paths:")
@@ -171,7 +184,7 @@ def main() -> int:
         if row is None:
             print(f"  {name}: MISSING")
             continue
-        verdict = "BLOCKED" if any(n == name for n, _ in wrappers) else "ok"
+        verdict = "BROKEN" if any(n == name for n, _ in broken) else "ok"
         print(f"  {name}: {verdict} (authenticated execute={row['authenticated_can_execute']})")
 
     return 0
