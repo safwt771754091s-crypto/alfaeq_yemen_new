@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 
 API_PATH = "/v1/projects/{ref}/database/query"
-DEFAULT_REF = "<secret-hidden>"
+DEFAULT_REF = "esvljorjykzgrpnrxnma"
 CLIENT_ROLES = ("anon", "authenticated")
 
 

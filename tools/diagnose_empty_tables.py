@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 
 API_PATH = "/v1/projects/{ref}/database/query"
-DEFAULT_REF = "<secret-hidden>"
+DEFAULT_REF = "esvljorjykzgrpnrxnma"
 
 
 def api_url(ref: str) -> str:

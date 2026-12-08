@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import re
 import pathlib
 import sys
 import unittest
@@ -77,6 +78,18 @@ class CountingTest(unittest.TestCase):
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main([], critical)
         self.assertIn("create_order: ok", out)
+
+
+class ProjectRefTest(unittest.TestCase):
+    def test_fallback_ref_matches_the_other_workflows(self):
+        # A 15-character ref survived here for weeks because nothing compared
+        # it to the 20-character one the working workflows use. The failure it
+        # caused ("Invalid project ref") only appeared at run time.
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        capture = (repo / ".github/workflows/capture-baseline-schema.yml").read_text()
+        expected = re.search(r"SUPABASE_PROJECT_REF \|\| '([^']*)'", capture).group(1)
+        self.assertEqual(len(expected), 20)
+        self.assertEqual(diag.DEFAULT_REF, expected)
 
 
 if __name__ == "__main__":
