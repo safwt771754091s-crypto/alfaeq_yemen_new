@@ -1509,6 +1509,12 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - GITHUB_TOKEN in env is EXPIRED (401). The working credential is in the git credential-helper: TOK=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | grep ^password= | cut -d= -f2-) then push to https://x-access-token:$TOK@github.com/...
 - Live platform gaps measured 2026-12-03: payment_providers=0, wallet_deposits=0, device_tokens=0, private.push_dispatch_config=0, orders=4 all cancelled, 1 store approved, 1 driver, 3906 products (8 with price 0.00, now flagged). Nothing can be bought and nobody is notified — those are the real blockers, not the automation bug.
 
+## Production selling-broken: 17 RPCs, 5 of 8 critical (2026-12-08, verified read-only)
+- MEASURED on the live DB via `.github/workflows/diagnose-private-grants.yml`. Discard the older "28 blocked" figure: it was inflated three ways (SECURITY DEFINER, overloads, stale ref). Full detail in `.openhands/memory/2026-12-08.md`.
+- ROOT CAUSE: `20261203003243_..._restrict_private_schema_client_execute_v1.sql` revokes EXECUTE on ALL `private` functions and re-grants only 4, and it runs AFTER `20261004050000_fix_order_and_driver_private_grants_v1.sql`. Every app RPC lives in `private`.
+- BROKEN: create_order, transition_order, ensure_my_wallet, settle_order, assign_order_driver, wallet_debit, plus every driver/merchant application RPC.
+- The sandbox `SUPABASE_ACCESS_TOKEN` is DEAD; CI's secret is valid. Run production diagnostics through Actions, never locally.
+
 ## Migration pipeline was dead — password, not region (2026-12-03, `e6537a0a` + `ac34b99d`)
 - `Apply Migrations` failed every run since the ledger was created. Step 6 tried 3 pooler hosts. aws-0 said `FATAL: password authentication failed` (host+user exist, secret wrong); aws-1 said ENOTFOUND; db.<ref> has no IPv6 on a runner. So the real cause was a WRONG DB PASSWORD in the `SUPABASE_DB_URL` secret — not the region the old message blamed.
 - DANGEROUS SECOND BUG: `public.schema_migrations` had 2 rows vs 138 migration files, so `mode: all` would replay 136 migrations on prod. The schema was ALREADY current (83 public tables, 74 private fns, newest index + trigger fns present) — only bookkeeping was missing. Backfilled to 138 rows via Management API; re-runs are now no-ops.
