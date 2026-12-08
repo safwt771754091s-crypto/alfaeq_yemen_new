@@ -74,19 +74,29 @@ def run_sql(token: str, ref: str, sql: str) -> list[dict]:
     return json.loads(body) if body.strip() else []
 
 
-# A wrapper is blocked when its body mentions a private function that the role
+# A wrapper is blocked when its body mentions a private function the role
 # cannot execute. Matching on `private.<name>` keeps the test tied to real
 # references instead of every function that merely exists.
+#
+# One row per (wrapper, referenced private function). `reachable_overloads`
+# counts the arities of the target a client role may execute; the wrapper only
+# breaks when that count is zero, because any one granted arity satisfies the
+# call. Matching by name alone accuses a function that already works.
 BLOCKED_SQL = """
 select distinct
   pu.proname as wrapper,
   pg_get_function_identity_arguments(pu.oid) as args,
   pd.proname as blocked_target,
   pu.prosecdef as security_definer,
-  array_remove(array[
-    case when has_function_privilege('anon', pu.oid, 'execute') then 'anon' end,
-    case when has_function_privilege('authenticated', pu.oid, 'execute') then 'authenticated' end
-  ], null) as callable_by
+  (
+    select count(*)
+      from pg_proc o
+      join pg_namespace onc on onc.oid = o.pronamespace
+     where onc.nspname = 'private'
+       and o.proname = pd.proname
+       and (has_function_privilege('anon', o.oid, 'execute')
+            or has_function_privilege('authenticated', o.oid, 'execute'))
+  ) as reachable_overloads
 from pg_proc pu
 join pg_namespace nu on nu.oid = pu.pronamespace
 join pg_proc pd on pd.prosrc is not null
@@ -96,8 +106,6 @@ where nu.nspname = 'public'
   and pu.prosrc like '%private.' || pd.proname || '%'
   and (has_function_privilege('anon', pu.oid, 'execute')
        or has_function_privilege('authenticated', pu.oid, 'execute'))
-  and not has_function_privilege('anon', pd.oid, 'execute')
-  and not has_function_privilege('authenticated', pd.oid, 'execute')
 order by 1, 2
 """
 
@@ -130,6 +138,29 @@ def literal_list(names: tuple[str, ...]) -> str:
     return "array[" + ",".join("'" + n.replace("'", "''") + "'" for n in names) + "]::text[]"
 
 
+def classify(blocked: list[dict]) -> tuple[dict, dict, dict]:
+    """Split rows into broken wrappers, definer-masked ones, and covered ones.
+
+    A row is not a failure on its own: the same wrapper appears once per
+    private function it references, and one granted overload anywhere in the
+    chain is enough for the call to succeed. Returns three mappings of
+    (name, args) -> targets.
+    """
+    broken: dict[tuple[str, str], list[str]] = {}
+    masked: dict[tuple[str, str], list[str]] = {}
+    covered: dict[tuple[str, str], list[str]] = {}
+    for row in blocked:
+        key = (row["wrapper"], row.get("args") or "")
+        target = row["blocked_target"]
+        if int(row.get("reachable_overloads") or 0) > 0:
+            covered.setdefault(key, []).append(target)
+        elif row.get("security_definer"):
+            masked.setdefault(key, []).append(target)
+        else:
+            broken.setdefault(key, []).append(target)
+    return broken, masked, covered
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default=os.environ.get("SUPABASE_PROJECT_REF", DEFAULT_REF))
@@ -152,28 +183,22 @@ def main() -> int:
         print(json.dumps({"blocked": blocked, "critical": critical}, indent=2))
         return 0
 
-    # One wrapper can reference several blocked private functions, so rows and
-    # wrappers differ. The count that matters to a customer is the number of
-    # entry points that fail, not the number of broken edges.
-    #
-    # A SECURITY DEFINER wrapper runs with the owner's privileges, so a missing
-    # grant on the private target does not stop it. Reporting those as broken
-    # would overstate the outage and hide the ones that really fail.
-    broken: dict[tuple[str, str], list[str]] = {}
-    masked: dict[tuple[str, str], list[str]] = {}
-    for row in blocked:
-        key = (row["wrapper"], row.get("args") or "")
-        bucket = masked if row.get("security_definer") else broken
-        bucket.setdefault(key, []).append(row["blocked_target"])
+    broken, masked, covered = classify(blocked)
 
     print(f"client-callable RPCs that fail on a private grant: {len(broken)}")
-    for (name, args), targets in sorted(broken.items()):
-        print(f"  {name}({args}) -> {', '.join('private.' + t for t in targets)}")
+    for (name, args_), targets in sorted(broken.items()):
+        print(f"  {name}({args_}) -> {', '.join('private.' + t for t in targets)}")
 
     if masked:
         print()
-        print(f"not affected (SECURITY DEFINER): {len(masked)}")
+        print(f"not affected, SECURITY DEFINER: {len(masked)}")
         for (name, _args), targets in sorted(masked.items()):
+            print(f"  {name} -> {', '.join('private.' + t for t in targets)}")
+
+    if covered:
+        print()
+        print(f"not affected, a granted overload exists: {len(covered)}")
+        for (name, _args), targets in sorted(covered.items()):
             print(f"  {name} -> {', '.join('private.' + t for t in targets)}")
 
     print()

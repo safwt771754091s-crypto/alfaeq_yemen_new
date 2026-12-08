@@ -14,7 +14,6 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import diagnose_private_grants as diag  # noqa: E402
 
-
 class ReadOnlyGuardTest(unittest.TestCase):
     def test_accepts_a_plain_select(self):
         diag.assert_read_only("select 1")
@@ -41,7 +40,6 @@ class ReadOnlyGuardTest(unittest.TestCase):
         # Substring matching on "create " would reject this; the guard must not.
         diag.assert_read_only("select created_at, updated_by from public.orders")
 
-
 class CountingTest(unittest.TestCase):
     def run_main(self, blocked, critical):
         with mock.patch.object(diag, "run_sql", side_effect=[blocked, critical]), \
@@ -54,8 +52,8 @@ class CountingTest(unittest.TestCase):
 
     def test_one_wrapper_calling_two_blocked_functions_counts_once(self):
         blocked = [
-            {"wrapper": "create_order", "args": "", "blocked_target": "a", "callable_by": ["authenticated"]},
-            {"wrapper": "create_order", "args": "", "blocked_target": "b", "callable_by": ["authenticated"]},
+            {"wrapper": "create_order", "args": "", "blocked_target": "a", "callable_by": ["authenticated"], "reachable_overloads": 0},
+            {"wrapper": "create_order", "args": "", "blocked_target": "b", "callable_by": ["authenticated"], "reachable_overloads": 0},
         ]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         code, out = self.run_main(blocked, critical)
@@ -65,7 +63,7 @@ class CountingTest(unittest.TestCase):
         self.assertIn("private.b", out)
 
     def test_critical_path_is_reported_blocked(self):
-        blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"]}]
+        blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"], "reachable_overloads": 0}]
         critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
         _, out = self.run_main(blocked, critical)
         self.assertIn("create_order: BROKEN", out)
@@ -85,14 +83,27 @@ class CountingTest(unittest.TestCase):
         # outage and bury the entry points that really fail.
         blocked = [
             {"wrapper": "create_order_paid", "args": "", "blocked_target": "x",
-             "callable_by": ["authenticated"], "security_definer": True},
+             "callable_by": ["authenticated"], "security_definer": True, "reachable_overloads": 0},
         ]
         critical = [{"proname": "create_order_paid", "authenticated_can_execute": True, "security_definer": True}]
         _, out = self.run_main(blocked, critical)
         self.assertIn("fail on a private grant: 0", out)
-        self.assertIn("not affected (SECURITY DEFINER): 1", out)
+        self.assertIn("not affected, SECURITY DEFINER: 1", out)
         self.assertIn("create_order_paid: ok", out)
 
+    def test_granted_overload_means_the_wrapper_is_not_broken(self):
+        # private.create_order_internal has several arities and only one may be
+        # granted. Accusing the wrapper by name alone would report a working
+        # entry point as broken.
+        blocked = [
+            {"wrapper": "create_order", "args": "", "blocked_target": "create_order_internal",
+             "callable_by": ["authenticated"], "security_definer": False, "reachable_overloads": 1},
+        ]
+        critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
+        _, out = self.run_main(blocked, critical)
+        self.assertIn("fail on a private grant: 0", out)
+        self.assertIn("not affected, a granted overload exists: 1", out)
+        self.assertIn("create_order: ok", out)
 
 class ProjectRefTest(unittest.TestCase):
     def test_fallback_ref_matches_the_other_workflows(self):
@@ -104,7 +115,6 @@ class ProjectRefTest(unittest.TestCase):
         expected = re.search(r"SUPABASE_PROJECT_REF \|\| '([^']*)'", capture).group(1)
         self.assertEqual(len(expected), 20)
         self.assertEqual(diag.DEFAULT_REF, expected)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
