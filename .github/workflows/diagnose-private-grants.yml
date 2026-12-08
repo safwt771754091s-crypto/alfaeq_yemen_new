@@ -38,7 +38,11 @@ jobs:
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
-        run: python3 tools/diagnose_private_grants.py | tee /tmp/report.txt
+        # pipefail: without it the step reports tee's status, so a non-zero exit
+        # from the tool prints the ::error:: annotation and still passes the job.
+        run: |
+          set -o pipefail
+          python3 tools/diagnose_private_grants.py | tee /tmp/report.txt
 
       - name: Summarise in the job output
         if: always()

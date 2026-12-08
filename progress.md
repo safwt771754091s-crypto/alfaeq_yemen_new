@@ -2510,10 +2510,31 @@ wallet_debit          | anon f | authenticated f | service_role t
 wallet_debit_internal | anon f | authenticated f | service_role t
 ```
 
+Full rebuild from the repo alone, `tools/sandbox/run_ci.sh`:
+
+```
+applied=135 failed=9 tables=82
+rebuild within budget (9 <= 9)
+client-callable RPCs blocked by private grants: 13   (was 21)
+orders accepted: 1, rejected for stock: 1 (expected 1 and 1)
+```
+
 `tools/test_diagnose_private_grants.py`: 16 tests OK. Two are new and pin the
 guard both ways (an open money path fails the run, a closed one passes). The
 diagnostic now prints the ACL beside each verdict, because the boolean alone
 sent me down the wrong root cause.
+
+### Two defects found while verifying
+1. The diagnostic's new exit code was decorative. The workflow step ran
+   `python3 ... | tee`, so the step inherited `tee`'s status: the tool printed
+   `::error::money path open to clients: wallet_debit` and the job still
+   concluded **success**. Added `set -o pipefail`.
+2. `20261209010000_restore_...` granted
+   `private.driver_update_location(double precision, double precision)`, which
+   exists in production and in no migration, so the rebuild failed on it and
+   went from 9 to 10 failures. Replaced that line with a guarded grant that
+   only runs when the function exists. The drift stays unresolved and visible;
+   it just no longer breaks the build.
 
 ### Not done, deliberately
 - Not merged. `apply-migrations.yml` runs on **push to main** and applies changed
@@ -2521,4 +2542,7 @@ sent me down the wrong root cause.
   owner's explicit approval.
 - `private.driver_update_location` exists in production and in no migration.
   Unresolved drift, recorded rather than guessed at.
+- 13 client-callable RPCs are still blocked on a private grant in the rebuild.
+  Fixing them means granting 13 more internals; that is the original security
+  decision and it is still the owner's to make.
 

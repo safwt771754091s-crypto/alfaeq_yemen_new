@@ -14,7 +14,6 @@ GRANT EXECUTE ON FUNCTION private.create_order_internal(jsonb, text, text, doubl
 GRANT EXECUTE ON FUNCTION private.driver_application_cancel(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.driver_application_decide(uuid, boolean, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.driver_application_submit(text, text, text, text, text, text) TO authenticated;
-GRANT EXECUTE ON FUNCTION private.driver_update_location(double precision, double precision) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.driver_update_order(text, text, double precision, double precision) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.ensure_driver_profile() TO authenticated;
 GRANT EXECUTE ON FUNCTION private.ensure_my_wallet_impl(text, text) TO authenticated;
@@ -25,3 +24,14 @@ GRANT EXECUTE ON FUNCTION private.redeem_merchant_invite_internal(text) TO authe
 GRANT EXECUTE ON FUNCTION private.settle_order_to_merchant(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.transition_order_internal(text, text, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.wallet_debit_internal(numeric, text, text, text, text) TO authenticated;
+
+-- private.driver_update_location exists in production and in no migration, so a
+-- rebuild from the repo alone has nothing to grant. Granting it unguarded fails
+-- the rebuild for a function this repository cannot create. The drift is real
+-- and still unresolved; this only stops it from breaking the build.
+DO $$
+BEGIN
+  IF to_regprocedure('private.driver_update_location(double precision, double precision)') IS NOT NULL THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION private.driver_update_location(double precision, double precision) TO authenticated';
+  END IF;
+END $$;
