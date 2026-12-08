@@ -1,0 +1,27 @@
+-- Restore authenticated EXECUTE only for private SECURITY DEFINER functions
+-- reached by existing authenticated SECURITY INVOKER public wrappers.
+--
+-- Each target was inspected in production: the function itself binds operations
+-- to auth.uid() or checks platform-staff/participant authorization.
+-- Do NOT grant wallet_credit_internal: its public wrapper is intentionally
+-- revoked to prevent self-service wallet minting.
+-- Do NOT grant list_couriers: its public wrapper is intentionally inaccessible.
+-- No EXECUTE is granted to anon or PUBLIC.
+
+GRANT EXECUTE ON FUNCTION private.approve_courier(text, boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.assign_order_driver(text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.create_order_internal(jsonb, text, text, double precision, double precision, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.driver_application_cancel(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.driver_application_decide(uuid, boolean, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.driver_application_submit(text, text, text, text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.driver_update_location(double precision, double precision) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.driver_update_order(text, text, double precision, double precision) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.ensure_driver_profile() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.ensure_my_wallet_impl(text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.merchant_application_cancel(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.merchant_application_decide(uuid, boolean, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.merchant_application_submit(text, text, text, text, text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.redeem_merchant_invite_internal(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.settle_order_to_merchant(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.transition_order_internal(text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.wallet_debit_internal(numeric, text, text, text, text) TO authenticated;
