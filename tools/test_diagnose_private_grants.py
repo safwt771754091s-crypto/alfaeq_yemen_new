@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Checks the private-grant diagnostic's guard and its counting."""
+
+from __future__ import annotations
+
+import io
+import pathlib
+import sys
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import diagnose_private_grants as diag  # noqa: E402
+
+
+class ReadOnlyGuardTest(unittest.TestCase):
+    def test_accepts_a_plain_select(self):
+        diag.assert_read_only("select 1")
+
+    def test_accepts_a_cte(self):
+        diag.assert_read_only("with x as (select 1) select * from x")
+
+    def test_rejects_a_write(self):
+        for sql in (
+            "update public.orders set status = 'paid'",
+            "delete from public.orders",
+            "drop table public.orders",
+            "grant execute on function private.x() to authenticated",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(ValueError):
+                    diag.assert_read_only(sql)
+
+    def test_rejects_a_write_hidden_after_a_select(self):
+        with self.assertRaises(ValueError):
+            diag.assert_read_only("select 1; delete from public.orders")
+
+    def test_does_not_reject_innocent_column_names(self):
+        # Substring matching on "create " would reject this; the guard must not.
+        diag.assert_read_only("select created_at, updated_by from public.orders")
+
+
+class CountingTest(unittest.TestCase):
+    def run_main(self, blocked, critical):
+        with mock.patch.object(diag, "run_sql", side_effect=[blocked, critical]), \
+             mock.patch.object(sys, "argv", ["diag"]), \
+             mock.patch.dict("os.environ", {"SUPABASE_ACCESS_TOKEN": "t"}):
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = diag.main()
+        return code, buffer.getvalue()
+
+    def test_one_wrapper_calling_two_blocked_functions_counts_once(self):
+        blocked = [
+            {"wrapper": "create_order", "args": "", "blocked_target": "a", "callable_by": ["authenticated"]},
+            {"wrapper": "create_order", "args": "", "blocked_target": "b", "callable_by": ["authenticated"]},
+        ]
+        critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
+        code, out = self.run_main(blocked, critical)
+        self.assertEqual(code, 0)
+        self.assertIn("blocked by private grants: 1", out)
+        self.assertIn("private.a", out)
+        self.assertIn("private.b", out)
+
+    def test_critical_path_is_reported_blocked(self):
+        blocked = [{"wrapper": "create_order", "args": "", "blocked_target": "x", "callable_by": ["anon"]}]
+        critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
+        _, out = self.run_main(blocked, critical)
+        self.assertIn("create_order: BLOCKED", out)
+
+    def test_absent_critical_function_is_named(self):
+        _, out = self.run_main([], [])
+        self.assertIn("create_order: MISSING", out)
+
+    def test_healthy_function_is_not_reported_blocked(self):
+        critical = [{"proname": "create_order", "authenticated_can_execute": True, "security_definer": False}]
+        _, out = self.run_main([], critical)
+        self.assertIn("create_order: ok", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

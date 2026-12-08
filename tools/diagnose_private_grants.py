@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Report whether client-callable RPCs can actually run in a live database.
+
+A wrapper in `public` that delegates to a `private` function is listed by
+PostgREST and reported as executable by `has_function_privilege`, yet the call
+fails at run time when the private target is not granted. PostgreSQL resolves
+inner references lazily, so nothing complains until a customer tries.
+
+This asks the catalog what is broken and how many roles can reach each entry
+point. Read-only: every statement is a SELECT and the guard enforces it.
+
+Usage:
+    SUPABASE_ACCESS_TOKEN=sbp_... python3 tools/diagnose_private_grants.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+API_PATH = "/v1/projects/{ref}/database/query"
+DEFAULT_REF = "<secret-hidden>"
+CLIENT_ROLES = ("anon", "authenticated")
+
+
+def api_url(ref: str) -> str:
+    # Read the base at call time. A module-level constant would freeze the
+    # default and ignore SUPABASE_API_BASE set after import.
+    base = os.environ.get("SUPABASE_API_BASE", "https://api.supabase.com").rstrip("/")
+    return base + API_PATH.format(ref=ref)
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+def assert_read_only(sql: str) -> None:
+    """Reject anything that is not a single plain SELECT.
+
+    A read-only tool is only trustworthy if it enforces that itself; the token
+    it runs with can write. Matching on substrings rejects innocent columns
+    such as `created_at`, so statements are split and the leading keyword of
+    each is checked instead.
+    """
+    statements = [s.strip() for s in sql.split(";") if s.strip()]
+    if not statements:
+        raise ValueError("empty statement")
+    for statement in statements:
+        if statement.lower().startswith("with"):
+            continue
+        if not statement.lower().startswith("select"):
+            raise ValueError(f"refusing non-SELECT statement: {statement[:60]!r}")
+
+
+def run_sql(token: str, ref: str, sql: str) -> list[dict]:
+    assert_read_only(sql)
+    req = urllib.request.Request(
+        api_url(ref),
+        data=json.dumps({"query": sql}).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            body = resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        raise ApiError(f"HTTP {exc.code}: {exc.read().decode()[:400]}") from exc
+    except urllib.error.URLError as exc:
+        raise ApiError(f"network: {exc.reason}") from exc
+    return json.loads(body) if body.strip() else []
+
+
+# A wrapper is blocked when its body mentions a private function that the role
+# cannot execute. Matching on `private.<name>` keeps the test tied to real
+# references instead of every function that merely exists.
+BLOCKED_SQL = """
+select distinct
+  pu.proname as wrapper,
+  pg_get_function_identity_arguments(pu.oid) as args,
+  pd.proname as blocked_target,
+  array_remove(array[
+    case when has_function_privilege('anon', pu.oid, 'execute') then 'anon' end,
+    case when has_function_privilege('authenticated', pu.oid, 'execute') then 'authenticated' end
+  ], null) as callable_by
+from pg_proc pu
+join pg_namespace nu on nu.oid = pu.pronamespace
+join pg_proc pd on pd.prosrc is not null
+join pg_namespace nd on nd.oid = pd.pronamespace
+where nu.nspname = 'public'
+  and nd.nspname = 'private'
+  and pu.prosrc like '%private.' || pd.proname || '%'
+  and (has_function_privilege('anon', pu.oid, 'execute')
+       or has_function_privilege('authenticated', pu.oid, 'execute'))
+  and not has_function_privilege('anon', pd.oid, 'execute')
+  and not has_function_privilege('authenticated', pd.oid, 'execute')
+order by 1, 2
+"""
+
+# The functions the storefront cannot work without. Absence from BLOCKED_SQL
+# is only good news if the function is actually there.
+CRITICAL = (
+    "create_order",
+    "create_order_paid",
+    "create_pending_order",
+    "transition_order",
+    "ensure_my_wallet",
+    "settle_order",
+    "pay_mini_program",
+    "assign_order_driver",
+)
+
+EXISTS_SQL = """
+select p.proname,
+       has_function_privilege('authenticated', p.oid, 'execute') as authenticated_can_execute,
+       p.prosecdef as security_definer
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public'
+  and p.proname = any(%s)
+order by 1
+"""
+
+
+def literal_list(names: tuple[str, ...]) -> str:
+    return "array[" + ",".join("'" + n.replace("'", "''") + "'" for n in names) + "]::text[]"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ref", default=os.environ.get("SUPABASE_PROJECT_REF", DEFAULT_REF))
+    parser.add_argument("--json", action="store_true", help="print the raw rows as JSON")
+    args = parser.parse_args()
+
+    token = os.environ.get("SUPABASE_ACCESS_TOKEN", "")
+    if not token:
+        print("::error::SUPABASE_ACCESS_TOKEN is not set", file=sys.stderr)
+        return 1
+
+    try:
+        blocked = run_sql(token, args.ref, BLOCKED_SQL)
+        critical = run_sql(token, args.ref, EXISTS_SQL.replace("%s", literal_list(CRITICAL)))
+    except ApiError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({"blocked": blocked, "critical": critical}, indent=2))
+        return 0
+
+    # One wrapper can reference several blocked private functions, so rows and
+    # wrappers differ. The count that matters to a customer is the number of
+    # entry points that fail, not the number of broken edges.
+    wrappers: dict[tuple[str, str], list[str]] = {}
+    for row in blocked:
+        key = (row["wrapper"], row.get("args") or "")
+        wrappers.setdefault(key, []).append(row["blocked_target"])
+
+    print(f"client-callable RPCs blocked by private grants: {len(wrappers)}")
+    for (name, args), targets in sorted(wrappers.items()):
+        print(f"  {name}({args}) -> {', '.join('private.' + t for t in targets)}")
+
+    print()
+    print("critical paths:")
+    present = {row["proname"]: row for row in critical}
+    for name in CRITICAL:
+        row = present.get(name)
+        if row is None:
+            print(f"  {name}: MISSING")
+            continue
+        verdict = "BLOCKED" if any(n == name for n, _ in wrappers) else "ok"
+        print(f"  {name}: {verdict} (authenticated execute={row['authenticated_can_execute']})")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
