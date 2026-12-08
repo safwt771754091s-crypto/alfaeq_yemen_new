@@ -1534,6 +1534,26 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - GitHub token CANNOT write Actions secrets (403 `Resource not accessible by integration`; needs admin:admin). So secrets must be fixed by the owner in the UI — the resolver exists to work around that.
 - Verified in CI run 47222343629: `Took the service-role key from the Management API`, `service-key {len: 219}`, `rest-read: ok`, `storage-write: ok`, success.
 
+## Merging to `main` DEPLOYS SQL (2026-12-09)
+- `.github/workflows/apply-migrations.yml` triggers on **push to main** touching `supabase/migrations/**` and applies the changed files to the live DB. Merging a PR that contains a migration is a production write. Never merge one without explicit owner approval; "tests passed" is not approval.
+- `tools/apply_migrations.py` refuses to re-run an edited migration: it compares checksums, warns, and skips. A migration already recorded in `public.schema_migrations` must never be edited, write a new one. A migration that exists only on a feature branch (not on main, not in the ledger) can still be fixed in place.
+
+## CI steps that pipe need `set -o pipefail`
+- `python3 tool.py | tee report.txt` makes the step inherit **tee's** status. A tool that exits 1 while printing `::error::...` still produces a green job. This silently disabled a security guard. Always `run: |` plus `set -o pipefail` when piping.
+
+## Rebuilding the schema locally (no psql in the sandbox)
+- `tools/sandbox/run_ci.sh` rebuilds from `supabase/migrations` alone, then runs checkout, failure-path and oversell checks. `KNOWN_FAILURE_BUDGET=9`, never raise it to pass: the 9 are production-only functions (`create_support_thread`, `adjust_product_inventory`, `rls_auto_enable`, `assign_order_driver`, `ensure_driver_profile`) plus `pgroonga`.
+- No postgres client in the container and apt install fails. Workaround: `docker run -d --name rebuild_probe -e POSTGRES_PASSWORD=... -v /workspace/project:/repo postgres:15`, then a shim at `/tmp/bin/psql` that rewrites `/workspace/project` to `/repo` and runs `exec docker exec -i rebuild_probe psql -U postgres -d probe "$@"`. Use a bash ARRAY: the naive `args="$args $a"` version word-splits SQL and silently yields an empty `tables=` and `0 orders accepted`.
+- Fresh DB per run, the script aborts if `public.orders` already exists.
+
+## Money path: `public.wallet_debit` open in prod (2026-12-09, branch `rebuild-from-repo-sandbox`, commit b9a72546)
+- Production grants `anon` + `authenticated` EXECUTE on `public.wallet_debit`; `wallet_credit` is closed. The grant is **out-of-band**: `main` holds neither the grant nor the restore migration, and replaying the whole chain on throwaway Postgres 15 ends with the grant absent.
+- `20261209010000_restore_authenticated_private_invoker_targets_v1` re-granted `private.wallet_debit_internal` to authenticated, undoing `20261120010000_security_audit_hardening_v1`.
+- Fix: `20261209020000_close_public_wallet_debit_v1.sql` revokes both from `public`/`anon`/`authenticated`, grants `service_role` only. Safe: 0 client call sites, all callers SECURITY DEFINER. NOT deployed.
+- Drift: `private.driver_update_location(double precision, double precision)` exists in production and in no migration. Any migration granting it must guard with `to_regprocedure(...) IS NOT NULL` or the rebuild fails.
+- `tools/diagnose_private_grants.py` exits non-zero when a money wrapper is open and prints the raw ACL; the boolean alone misled me once.
+- Dependabot Auto-Merge (`pull_request_target`) reports `startup_failure`, pre-existing since `aed7daa5`, unrelated.
+
 ## Reading production without any admin credential (2026-10-03, phase-0 audit)
 - `SUPABASE_ACCESS_TOKEN` in THIS sandbox is a 53-char `AQ.A…` token → 401 `JWT could not be decoded`. Management API tools (`apply_migrations.py`, `fetch_service_key.py`) cannot run here; they only work in CI. `GITHUB_TOKEN` env is expired too — use the git credential-helper token.
 - To read production: `https://<ref>.supabase.co/rest/v1/<table>?select=…` with `apikey`+`Bearer` = the publishable fallback key in `lib/services/supabase_service.dart` (`sb_publishable_…`), `Prefer: count=exact`, `Range: 0-0`. Ref is in `supabase/.temp/linked-project.json`. Verified: anon reads of users/wallets/audit_logs/chat_threads = 0 rows (RLS holds), products/stores/sections readable.
