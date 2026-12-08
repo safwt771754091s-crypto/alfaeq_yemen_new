@@ -262,12 +262,15 @@ def main() -> int:
         print("targets that are NOT security definer (do not grant): 0")
 
     print()
+    open_wrappers = []
     if sensitive:
         print("money-minting wrappers:")
         for row in sensitive:
             leak = row["anon_can_execute"] or row["authenticated_can_execute"]
             state = "OPEN" if leak else "closed"
-            print(f"  {row['proname']}({row['args']}): {state}")
+            print(f"  {row['proname']}({row['args']}): {state}  acl={row['acl']}")
+            if leak:
+                open_wrappers.append(row["proname"])
     else:
         print("money-minting wrappers: MISSING")
 
@@ -292,6 +295,16 @@ def main() -> int:
             print(f"  {row['proname']}({row['args']})")
     else:
         print("private functions service_role cannot execute: 0")
+
+    # A broken customer path is a bug; an open money path is a security hole.
+    # Failing the job makes the difference visible in CI instead of in a log
+    # nobody reads.
+    if open_wrappers:
+        print(
+            f"::error::money path open to clients: {', '.join(open_wrappers)}",
+            file=sys.stderr,
+        )
+        return 1
 
     return 0
 

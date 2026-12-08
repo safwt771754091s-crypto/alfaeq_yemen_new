@@ -119,6 +119,34 @@ class CountingTest(unittest.TestCase):
         self.assertIn("targets that are NOT security definer (do not grant): 1", out)
         self.assertIn("private.wallet_credit_internal", out)
 
+    def test_an_open_money_path_fails_the_run(self):
+        open_debit = [{"proname": "wallet_debit", "args": "", "anon_can_execute": False,
+                       "authenticated_can_execute": True, "acl": "x"}]
+        with mock.patch.object(diag, "run_sql", side_effect=[[], [], [], open_debit]), \
+             mock.patch.object(sys, "argv", ["diag"]), \
+             mock.patch.dict("os.environ", {"SUPABASE_ACCESS_TOKEN": "t"}):
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = diag.main()
+        self.assertEqual(code, 1)
+        self.assertIn("wallet_debit", buffer.getvalue())
+
+    def test_a_closed_money_path_passes(self):
+        closed = [
+            {"proname": "wallet_credit", "args": "", "anon_can_execute": False,
+             "authenticated_can_execute": False, "acl": "x"},
+            {"proname": "wallet_debit", "args": "", "anon_can_execute": False,
+             "authenticated_can_execute": False, "acl": "x"},
+        ]
+        with mock.patch.object(diag, "run_sql", side_effect=[[], [], [], closed]), \
+             mock.patch.object(sys, "argv", ["diag"]), \
+             mock.patch.dict("os.environ", {"SUPABASE_ACCESS_TOKEN": "t"}):
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = diag.main()
+        self.assertEqual(code, 0)
+        self.assertIn("wallet_debit", buffer.getvalue())
+
     def test_server_outage_is_reported_separately_from_the_client_one(self):
         # service_role losing EXECUTE breaks edge functions and triggers even
         # when no customer is involved, so it must not be folded into the
