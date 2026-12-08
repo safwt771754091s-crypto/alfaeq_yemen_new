@@ -133,6 +133,21 @@ where n.nspname = 'public'
 order by 1
 """
 
+# `REVOKE EXECUTE ... FROM PUBLIC` also strips the access every role inherited
+# from PUBLIC, so service_role can lose the server path at the same moment. Edge
+# functions and triggers run as service_role, so this is a second outage, not a
+# detail of the first, and it needs its own line in the report.
+SERVER_SQL = """
+select p.proname,
+       pg_get_function_identity_arguments(p.oid) as args
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'private'
+  and p.prokind = 'f'
+  and not has_function_privilege('service_role', p.oid, 'execute')
+order by 1, 2
+"""
+
 
 def literal_list(names: tuple[str, ...]) -> str:
     return "array[" + ",".join("'" + n.replace("'", "''") + "'" for n in names) + "]::text[]"
@@ -175,12 +190,16 @@ def main() -> int:
     try:
         blocked = run_sql(token, args.ref, BLOCKED_SQL)
         critical = run_sql(token, args.ref, EXISTS_SQL.replace("%s", literal_list(CRITICAL)))
+        server_blocked = run_sql(token, args.ref, SERVER_SQL)
     except ApiError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
 
     if args.json:
-        print(json.dumps({"blocked": blocked, "critical": critical}, indent=2))
+        print(json.dumps(
+            {"blocked": blocked, "critical": critical, "server_blocked": server_blocked},
+            indent=2,
+        ))
         return 0
 
     broken, masked, covered = classify(blocked)
@@ -211,6 +230,17 @@ def main() -> int:
             continue
         verdict = "BROKEN" if any(n == name for n, _ in broken) else "ok"
         print(f"  {name}: {verdict} (authenticated execute={row['authenticated_can_execute']})")
+
+    # A client outage and a server outage are different failures. service_role
+    # losing EXECUTE breaks edge functions and triggers even when no customer is
+    # involved, so it is reported on its own line.
+    print()
+    if server_blocked:
+        print(f"private functions service_role cannot execute: {len(server_blocked)}")
+        for row in server_blocked:
+            print(f"  {row['proname']}({row['args']})")
+    else:
+        print("private functions service_role cannot execute: 0")
 
     return 0
 
