@@ -13,12 +13,19 @@ name: Diagnose Private Grants
 
 on:
   workflow_dispatch:
+  # workflow_dispatch only runs from the default branch, so the tool is also
+  # exercised whenever it changes. Same-repo PRs see the secret; forks do not.
+  pull_request:
+    paths:
+      - 'tools/diagnose_private_grants.py'
+      - '.github/workflows/diagnose-private-grants.yml'
 
 permissions:
   contents: read
 
 jobs:
   diagnose:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
