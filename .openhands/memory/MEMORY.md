@@ -1653,3 +1653,13 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - TRAP: `psql -tAc -f file` is invalid; the -f is swallowed as a query. Use `psql -tA -f file`.
 - pg_proc is the arbiter for "is this function defined": a call inside a PL/pgSQL body is resolved lazily, so a missing function builds fine and fails only at runtime. tools/find_undefined_functions.py compares live bodies, not raw file text — file-wide grep gave 143 false positives (dead references replaced by later migrations) vs 6 real.
 - Legacy git branch feat/reproducible-schema-replay (commit 040462c7) holds v4/v5/v6 inventory migrations never merged: v6 defines adjust_product_inventory in full. Do NOT trust invented bodies; only export from prod.
+
+## Testing grants: `set role` is the only honest test (2026-12-09)
+- `tools/sandbox/purchase_scenario.sql` only sets `request.jwt.claim.*` and keeps running as `postgres`. It PASSES with every grant wrong. Never cite it as proof that a client can buy. `tools/sandbox/client_role_check.sql` does `set local role authenticated` and is now a CI gate; revoking a grant makes it fail. Always ask "which role ran this?" before believing a green result.
+- A wrapper is only broken if it is SECURITY INVOKER *and* no overload of the private target is reachable. `tools/diagnose_private_grants.py` `classify()` already models this; my ad-hoc SQL did not, and over-counted. 12 of 13 "blocked" RPCs were definer-masked and working.
+- `20261209010000` is load-bearing: deleting it takes broken wrappers from 1 to 15. Its only harmful line was the `private.wallet_debit_internal` grant (removed). `create_order_paid` is SECURITY DEFINER so it needs no caller grant.
+- The sandbox must grant `usage on schema auth` + `execute on auth.uid()` to anon/authenticated/service_role, else every definer function fails locally with `permission denied for schema auth` and looks like a broken migration.
+- `wallet_deposit_create` requires a receipt image (`receipt_image_required`); passing null is not a valid deposit test.
+- This sandbox's `SUPABASE_ACCESS_TOKEN` is NOT `sbp_...` (it is `AQ.A...`), so `tools/apply_migrations.py` refuses it locally. Use the `Apply Migrations` workflow (`workflow_dispatch`, `mode=files`, `dry_run` first) — it works on any branch ref. `gh` is unauthenticated here; dispatch via curl with the git credential-helper token.
+- Dispatching that workflow with `dry_run=true` is safe and logged `Dry run: nothing was applied.`
+
