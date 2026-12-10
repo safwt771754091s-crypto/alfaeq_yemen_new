@@ -20,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: deno-checks-${{ github.workflow }}-${{ github.ref }}
+  # Unique run groups prevent an orphaned worker job from blocking later PR checks.
+  group: deno-checks-${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: true
 
 jobs:
