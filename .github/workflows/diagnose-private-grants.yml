@@ -12,6 +12,7 @@ name: Diagnose Private Grants
 # written, nothing is deployed.
 
 on:
+  workflow_dispatch:
   # Manual only: this job uses a live Supabase management token.
   # Never expose production credentials to pull-request code.
 
