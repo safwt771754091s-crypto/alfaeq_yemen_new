@@ -52,6 +52,13 @@ rm -f "$WALLET_ACL_FAILURE"
     fi
   done
 
+  # This is a newly introduced production migration, not one of the known
+  # historical gaps. It must apply cleanly on a repo-only rebuild.
+  if grep -q '^20261209010000_restore_authenticated_private_invoker_targets_v1.sql|' "$FAILURES"; then
+    echo "::error::the authenticated private-target grants migration failed in the sandbox"
+    touch "$WALLET_ACL_FAILURE"
+  fi
+
   echo "== wallet debit migration ACL regression =="
   # Re-open the exact dangerous privilege in this disposable Postgres only,
   # then execute the real migration file (not a hand-written simulation).
