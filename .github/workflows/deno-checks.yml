@@ -48,6 +48,7 @@ jobs:
       - name: The undefined-function finder reports only real gaps
         run: python3 tools/test_find_undefined_functions.py
 
+      # Keep the SQL safety regression suite in the normal migration-tooling gate.
       - name: The live grant diagnostic rejects every non-SELECT statement
         run: python3 tools/test_diagnose_private_grants.py
 
