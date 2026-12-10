@@ -4,6 +4,15 @@ on:
   pull_request:
     paths:
       - 'supabase/functions/automation-worker/**'
+      - 'supabase/migrations/**'
+      - 'tools/apply_migrations.py'
+      - 'tools/dump_baseline_schema.py'
+      - 'tools/test_apply_migrations_*.py'
+      - 'tools/test_dump_baseline_functions.py'
+      - 'tools/find_undefined_functions.py'
+      - 'tools/test_find_undefined_functions.py'
+      - 'tools/diagnose_private_grants.py'
+      - 'tools/test_diagnose_private_grants.py'
       - '.github/workflows/deno-checks.yml'
   workflow_dispatch:
 
@@ -11,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: deno-checks-${{ github.workflow }}-${{ github.ref }}
+  # Unique run groups prevent an orphaned worker job from blocking later PR checks.
+  group: deno-checks-${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +39,19 @@ jobs:
 
       - name: Empty-table diagnosis cannot write
         run: python3 tools/test_diagnose_empty_tables.py
+
+      - name: The baseline is applied before the migrations that depend on it
+        run: python3 tools/test_apply_migrations_order.py
+
+      - name: The baseline captures only functions that are safe to recreate
+        run: python3 tools/test_dump_baseline_functions.py
+
+      - name: The undefined-function finder reports only real gaps
+        run: python3 tools/test_find_undefined_functions.py
+
+      # Keep the SQL safety regression suite in the normal migration-tooling gate.
+      - name: The live grant diagnostic rejects every non-SELECT statement
+        run: python3 tools/test_diagnose_private_grants.py
 
   automation-worker:
     runs-on: ubuntu-latest

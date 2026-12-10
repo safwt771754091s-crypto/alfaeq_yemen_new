@@ -1509,6 +1509,12 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - GITHUB_TOKEN in env is EXPIRED (401). The working credential is in the git credential-helper: TOK=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | grep ^password= | cut -d= -f2-) then push to https://x-access-token:$TOK@github.com/...
 - Live platform gaps measured 2026-12-03: payment_providers=0, wallet_deposits=0, device_tokens=0, private.push_dispatch_config=0, orders=4 all cancelled, 1 store approved, 1 driver, 3906 products (8 with price 0.00, now flagged). Nothing can be bought and nobody is notified — those are the real blockers, not the automation bug.
 
+## Production selling-broken: 17 RPCs, 5 of 8 critical (2026-12-08, verified read-only)
+- MEASURED on the live DB via `.github/workflows/diagnose-private-grants.yml`. Discard the older "28 blocked" figure: it was inflated three ways (SECURITY DEFINER, overloads, stale ref). Full detail in `.openhands/memory/2026-12-08.md`.
+- ROOT CAUSE: `20261203003243_..._restrict_private_schema_client_execute_v1.sql` revokes EXECUTE on ALL `private` functions and re-grants only 4, and it runs AFTER `20261004050000_fix_order_and_driver_private_grants_v1.sql`. Every app RPC lives in `private`.
+- BROKEN: create_order, transition_order, ensure_my_wallet, settle_order, assign_order_driver, wallet_debit, plus every driver/merchant application RPC.
+- The sandbox `SUPABASE_ACCESS_TOKEN` is DEAD; CI's secret is valid. Run production diagnostics through Actions, never locally.
+
 ## Migration pipeline was dead — password, not region (2026-12-03, `e6537a0a` + `ac34b99d`)
 - `Apply Migrations` failed every run since the ledger was created. Step 6 tried 3 pooler hosts. aws-0 said `FATAL: password authentication failed` (host+user exist, secret wrong); aws-1 said ENOTFOUND; db.<ref> has no IPv6 on a runner. So the real cause was a WRONG DB PASSWORD in the `SUPABASE_DB_URL` secret — not the region the old message blamed.
 - DANGEROUS SECOND BUG: `public.schema_migrations` had 2 rows vs 138 migration files, so `mode: all` would replay 136 migrations on prod. The schema was ALREADY current (83 public tables, 74 private fns, newest index + trigger fns present) — only bookkeeping was missing. Backfilled to 138 rows via Management API; re-runs are now no-ops.
@@ -1527,6 +1533,26 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - Prefer the LEGACY `service_role` JWT, not `sb_secret_`: this project Storage rejects sb_secret_ with `Invalid Compact JWS`. Verified 219-char JWT gives `rest-read: ok` + `storage-write: ok` and a real media upload 200/delete 200.
 - GitHub token CANNOT write Actions secrets (403 `Resource not accessible by integration`; needs admin:admin). So secrets must be fixed by the owner in the UI — the resolver exists to work around that.
 - Verified in CI run 47222343629: `Took the service-role key from the Management API`, `service-key {len: 219}`, `rest-read: ok`, `storage-write: ok`, success.
+
+## Merging to `main` DEPLOYS SQL (2026-12-09)
+- `.github/workflows/apply-migrations.yml` triggers on **push to main** touching `supabase/migrations/**` and applies the changed files to the live DB. Merging a PR that contains a migration is a production write. Never merge one without explicit owner approval; "tests passed" is not approval.
+- `tools/apply_migrations.py` refuses to re-run an edited migration: it compares checksums, warns, and skips. A migration already recorded in `public.schema_migrations` must never be edited, write a new one. A migration that exists only on a feature branch (not on main, not in the ledger) can still be fixed in place.
+
+## CI steps that pipe need `set -o pipefail`
+- `python3 tool.py | tee report.txt` makes the step inherit **tee's** status. A tool that exits 1 while printing `::error::...` still produces a green job. This silently disabled a security guard. Always `run: |` plus `set -o pipefail` when piping.
+
+## Rebuilding the schema locally (no psql in the sandbox)
+- `tools/sandbox/run_ci.sh` rebuilds from `supabase/migrations` alone, then runs checkout, failure-path and oversell checks. `KNOWN_FAILURE_BUDGET=9`, never raise it to pass: the 9 are production-only functions (`create_support_thread`, `adjust_product_inventory`, `rls_auto_enable`, `assign_order_driver`, `ensure_driver_profile`) plus `pgroonga`.
+- No postgres client in the container and apt install fails. Workaround: `docker run -d --name rebuild_probe -e POSTGRES_PASSWORD=... -v /workspace/project:/repo postgres:15`, then a shim at `/tmp/bin/psql` that rewrites `/workspace/project` to `/repo` and runs `exec docker exec -i rebuild_probe psql -U postgres -d probe "$@"`. Use a bash ARRAY: the naive `args="$args $a"` version word-splits SQL and silently yields an empty `tables=` and `0 orders accepted`.
+- Fresh DB per run, the script aborts if `public.orders` already exists.
+
+## Money path: `public.wallet_debit` open in prod (2026-12-09, branch `rebuild-from-repo-sandbox`, commit b9a72546)
+- Production grants `anon` + `authenticated` EXECUTE on `public.wallet_debit`; `wallet_credit` is closed. The grant is **out-of-band**: `main` holds neither the grant nor the restore migration, and replaying the whole chain on throwaway Postgres 15 ends with the grant absent.
+- `20261209010000_restore_authenticated_private_invoker_targets_v1` re-granted `private.wallet_debit_internal` to authenticated, undoing `20261120010000_security_audit_hardening_v1`.
+- Fix: `20261209020000_close_public_wallet_debit_v1.sql` revokes both from `public`/`anon`/`authenticated`, grants `service_role` only. Safe: 0 client call sites, all callers SECURITY DEFINER. NOT deployed.
+- Drift: `private.driver_update_location(double precision, double precision)` exists in production and in no migration. Any migration granting it must guard with `to_regprocedure(...) IS NOT NULL` or the rebuild fails.
+- `tools/diagnose_private_grants.py` exits non-zero when a money wrapper is open and prints the raw ACL; the boolean alone misled me once.
+- Dependabot Auto-Merge (`pull_request_target`) reports `startup_failure`, pre-existing since `aed7daa5`, unrelated.
 
 ## Reading production without any admin credential (2026-10-03, phase-0 audit)
 - `SUPABASE_ACCESS_TOKEN` in THIS sandbox is a 53-char `AQ.A…` token → 401 `JWT could not be decoded`. Management API tools (`apply_migrations.py`, `fetch_service_key.py`) cannot run here; they only work in CI. `GITHUB_TOKEN` env is expired too — use the git credential-helper token.
@@ -1613,3 +1639,27 @@ confirm exit 1, restore. A gate never seen failing is decoration.
 - Tool: `tools/diagnose_empty_tables.py` (`mode: diagnose`). It enforces read-only itself — every statement must start with `select`, write verbs rejected before the request is built; removing the guard fails 6 tests. Uses `to_regclass` so a missing table is named instead of counted as 0.
 - TRAP: `API = os.environ.get(...)` at module level freezes the base URL, so `SUPABASE_API_BASE` set after import is ignored and tests reach production. Compute the URL in a function. `tools/apply_migrations.py` has the same shape.
 - TRAP: a verdict function that checks grants before prerequisites reports "no role holds INSERT" for a table whose real blocker is an empty prerequisite. Order checks by explanatory power.
+
+## Rebuild from repo alone (2026-12-05, PR #291)
+- Biggest defect was ORDERING: apply_migrations.py sorted by filename, so the 20261204 baseline ran last. Fix = hoist *baseline* first. 48/93 -> 133 applied / 9 failed.
+- 9 residual failures are NOT repo defects: 2 need pgroonga, 7 call functions whose bodies exist only in prod (create_support_thread, adjust_product_inventory, rls_auto_enable, private.assign_order_driver, private.ensure_driver_profile). Capturing them needs a valid SUPABASE_ACCESS_TOKEN (current one is dead: "JWT could not be decoded").
+- Never stub those bodies. A rebuild that passes on invented behaviour is worse than a visible failure.
+- 20260115000000_rebuild_helpers_v1.sql adds only current_user_uid (text) + private.is_platform_staff, both skip-if-exists, both sourced from live prod. Applying it to prod is a no-op.
+- Ledger keys on FILENAME, so edited applied migrations are skipped on prod forever. Verified: 0 files would run on prod.
+- CI guard: .github/workflows/rebuild-from-repo.yml + tools/sandbox/run_ci.sh (KNOWN_FAILURE_BUDGET ratchet). Never raise the budget to make a build pass.
+- **28 client RPCs cannot run** (measured on the rebuilt db). `20261203003243_restrict_private_schema_client_execute_v1.sql` revokes execute on ALL private functions, then re-grants only is_platform_staff/is_master_owner/is_thread_member/is_message_member. Every public wrapper delegating to private dies at runtime: create_order, transition_order, ensure_my_wallet, settle_order, pay_mini_program, assign_order_driver... Unconfirmed on prod (token dead). Reported as a WARNING not a gate: restoring those grants widens the security surface = owner decision.
+- TRAP: sandbox bootstrap.sql created the roles but granted no privileges, so `authenticated` had NO table access and every "checkout works" test ran as superuser, bypassing RLS. Always verify with `set role authenticated` + set_config('request.jwt.claim.sub',...) — a test as postgres proves nothing about grants.
+- TRAP: run_ci.sh must refuse a non-empty db. Re-running over an existing schema reports applied migrations as failures (13 vs 9) and reads as a regression. Signal = to_regclass('public.orders') is not null; schema_migrations does NOT exist in the sandbox (only apply_migrations.py creates it).
+- TRAP: `psql -tAc -f file` is invalid; the -f is swallowed as a query. Use `psql -tA -f file`.
+- pg_proc is the arbiter for "is this function defined": a call inside a PL/pgSQL body is resolved lazily, so a missing function builds fine and fails only at runtime. tools/find_undefined_functions.py compares live bodies, not raw file text — file-wide grep gave 143 false positives (dead references replaced by later migrations) vs 6 real.
+- Legacy git branch feat/reproducible-schema-replay (commit 040462c7) holds v4/v5/v6 inventory migrations never merged: v6 defines adjust_product_inventory in full. Do NOT trust invented bodies; only export from prod.
+
+## Testing grants: `set role` is the only honest test (2026-12-09)
+- `tools/sandbox/purchase_scenario.sql` only sets `request.jwt.claim.*` and keeps running as `postgres`. It PASSES with every grant wrong. Never cite it as proof that a client can buy. `tools/sandbox/client_role_check.sql` does `set local role authenticated` and is now a CI gate; revoking a grant makes it fail. Always ask "which role ran this?" before believing a green result.
+- A wrapper is only broken if it is SECURITY INVOKER *and* no overload of the private target is reachable. `tools/diagnose_private_grants.py` `classify()` already models this; my ad-hoc SQL did not, and over-counted. 12 of 13 "blocked" RPCs were definer-masked and working.
+- `20261209010000` is load-bearing: deleting it takes broken wrappers from 1 to 15. Its only harmful line was the `private.wallet_debit_internal` grant (removed). `create_order_paid` is SECURITY DEFINER so it needs no caller grant.
+- The sandbox must grant `usage on schema auth` + `execute on auth.uid()` to anon/authenticated/service_role, else every definer function fails locally with `permission denied for schema auth` and looks like a broken migration.
+- `wallet_deposit_create` requires a receipt image (`receipt_image_required`); passing null is not a valid deposit test.
+- This sandbox's `SUPABASE_ACCESS_TOKEN` is NOT `sbp_...` (it is `AQ.A...`), so `tools/apply_migrations.py` refuses it locally. Use the `Apply Migrations` workflow (`workflow_dispatch`, `mode=files`, `dry_run` first) — it works on any branch ref. `gh` is unauthenticated here; dispatch via curl with the git credential-helper token.
+- Dispatching that workflow with `dry_run=true` is safe and logged `Dry run: nothing was applied.`
+

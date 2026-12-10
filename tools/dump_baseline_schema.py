@@ -34,6 +34,14 @@ LINKED = ROOT / "supabase" / ".temp" / "linked-project.json"
 
 SKIP_TABLES = {"schema_migrations", "spatial_ref_sys"}
 
+# Functions owned by the platform. A hosted project ships them; a bare Postgres
+# must not pretend to implement them, so they are never captured here.
+PLATFORM_SCHEMAS = {"auth", "storage", "vault", "realtime", "supabase_functions", "graphql", "extensions", "pgbouncer", "net"}
+
+# Security-definer functions are the privilege boundary of the whole app. They
+# are only exported when they are provably covered by a migration file.
+SEARCH_RE = re.compile(r"create\s+(?:or\s+replace\s+)?function\s+(?:public\.)?\"?([a-z0-9_]+)\"?", re.IGNORECASE)
+
 CREATE_RE = re.compile(
     r"create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?\"?([a-z0-9_]+)\"?",
     re.IGNORECASE,
@@ -79,6 +87,14 @@ def covered_tables() -> set[str]:
     for path in sorted(MIGRATIONS.glob("*.sql")):
         text = path.read_text(encoding="utf-8", errors="replace")
         names.update(m.group(1).lower() for m in CREATE_RE.finditer(text))
+    return names
+
+
+def covered_functions() -> set[str]:
+    names: set[str] = set()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        names.update(m.group(1).lower() for m in SEARCH_RE.finditer(text))
     return names
 
 
@@ -194,6 +210,29 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
     )
     am_extension = {r["object_name"]: r["extname"] for r in ext_objects if r["kind"] == "am"}
     type_extension = {r["object_name"]: r["extname"] for r in ext_objects if r["kind"] == "type"}
+
+    functions = run_query(
+        ref,
+        """
+        select n.nspname as schema_name,
+               p.proname as name,
+               pg_get_function_identity_arguments(p.oid) as args,
+               p.prosecdef as security_definer,
+               pg_get_functiondef(p.oid) as definition
+        from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname in ('public', 'private')
+          and p.prokind = 'f'
+          and not exists (
+            select 1 from pg_depend d
+            join pg_extension e on e.oid = d.refobjid
+            where d.objid = p.oid and d.deptype = 'e'
+          )
+        order by n.nspname, p.proname, args
+        """,
+    )
+    covered_fn = covered_functions()
+    uncovered_functions = [f for f in functions if f["name"].lower() not in covered_fn]
 
     covered = covered_tables()
     live = [t["name"] for t in tables if t["name"] not in SKIP_TABLES]
@@ -333,7 +372,39 @@ def build_sql(ref: str) -> tuple[str, list[str], dict]:
         out.extend(rls_statements)
         out.append("")
 
-    stats = {"live": len(live), "covered": len(live) - len(missing), "missing": len(missing)}
+    # Functions the live project has and no migration defines. Migrations such as
+    # 20260922190300 call them without creating them, so a rebuild stops there
+    # unless they exist first.
+    exported = [f for f in uncovered_functions if not f["security_definer"]]
+    withheld = [f for f in uncovered_functions if f["security_definer"]]
+    if exported:
+        out.append("-- Functions present in production that no migration creates.")
+        out.append("-- Captured because earlier migrations call them before defining them.")
+        out.append("-- Each is replaced only where it does not already exist.")
+        for fn in exported:
+            qualified = f'{fn["schema_name"]}.{ident(fn["name"])}({fn["args"]})'
+            out.append(
+                "do $fn$ begin\n"
+                f"  if to_regprocedure('{qualified}') is null then\n"
+                + "".join(f"    {line}\n" for line in fn["definition"].strip().splitlines())
+                + "  end if;\n"
+                "end $fn$;"
+            )
+        out.append("")
+    if withheld:
+        out.append("-- Security-definer functions that no migration creates. These guard")
+        out.append("-- privileged data, so they are deliberately not generated; add them to a")
+        out.append("-- migration after reviewing their body:")
+        out.extend(f'--   {f["schema_name"]}.{f["name"]}({f["args"]})' for f in withheld)
+        out.append("")
+
+    stats = {
+        "live": len(live),
+        "covered": len(live) - len(missing),
+        "missing": len(missing),
+        "functions_exported": len(exported),
+        "functions_withheld": len(withheld),
+    }
     return "\n".join(out), missing, stats
 
 
@@ -347,6 +418,11 @@ def main() -> int:
     sql, missing, stats = build_sql(project_ref(args.project_ref))
     print(
         f"live tables: {stats['live']} | covered: {stats['covered']} | uncovered: {stats['missing']}",
+        file=sys.stderr,
+    )
+    print(
+        f"functions exported: {stats['functions_exported']} | withheld (security definer): "
+        f"{stats['functions_withheld']}",
         file=sys.stderr,
     )
 

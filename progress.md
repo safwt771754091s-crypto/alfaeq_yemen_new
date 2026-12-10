@@ -2400,3 +2400,189 @@ to patch, and no amount of seeding changes it.
 never signs in, adds to cart, or pays. No automated test covers checkout against
 the real backend.
 
+## 2026-12-08 — Production grant audit (read-only)
+
+Chosen path: diagnose production before changing anything. Nothing was written
+to production, no migration was added, no permission was widened.
+
+New, read-only:
+- `tools/diagnose_private_grants.py` asks the live catalog which public wrappers
+  a client can reach but cannot run, and checks eight critical paths. Every
+  statement is a SELECT and the guard enforces that.
+- `tools/test_diagnose_private_grants.py` holds 12 tests.
+- `.github/workflows/diagnose-private-grants.yml` runs it on the PR and on
+  demand. `workflow_dispatch` alone was not enough: it only runs from the
+  default branch, so the tool could not be exercised before merge.
+
+Measured on production (run 48166026823):
+
+    client-callable RPCs that fail on a private grant: 17
+    not affected, SECURITY DEFINER: 14
+    create_order: BROKEN      create_order_paid: ok
+    transition_order: BROKEN  create_pending_order: ok
+    ensure_my_wallet: BROKEN  pay_mini_program: ok
+    settle_order: BROKEN
+    assign_order_driver: BROKEN
+
+Root cause: `20261203003243_restrict_private_schema_client_execute_v1.sql`
+revokes EXECUTE on every `private` function and re-grants only four read
+helpers. All application logic lives in `private`. It also runs after
+`20261004050000_fix_order_and_driver_private_grants_v1.sql`, so that earlier fix
+is undone.
+
+Corrections made to my own earlier figure (28 -> 17), each proved not assumed:
+1. SECURITY DEFINER wrappers still work. Proved on a throwaway database: an
+   invoker wrapper over an ungranted private function fails with permission
+   denied, while the identical definer wrapper returns ok.
+2. Overloads. `private.create_order_internal` has several arities and one is
+   granted, so matching by name accused a working wrapper.
+3. The fallback project ref was stale (15 characters against the live 20),
+   which failed the first production run with "Invalid project ref". A test now
+   asserts the fallbacks agree with the workflow known to work.
+
+Not done, deliberately: no fix applied. Widening grants is a security decision
+and needs the owner's explicit approval.
+
+## 2026-12-09 — the money path: `public.wallet_debit` is open in production
+
+### What I checked
+Production ACL, read through `tools/diagnose_private_grants.py`:
+
+```
+wallet_credit  closed  acl=postgres=X/postgres | service_role=X/postgres
+wallet_debit   OPEN    acl=postgres=X/postgres | service_role=X/postgres
+                             | anon=X/postgres | authenticated=X/postgres
+```
+
+The client-blocked count is now **0**. The grant outage from the entry above is
+over, so the remaining defect is the opposite one: a closed path was reopened.
+
+### Root cause, proved not assumed
+The first explanation I wrote was wrong. I claimed
+`20261203003243_restrict_private_schema_client_execute_v1` stripped the grant
+and the repair restored it. Replaying the chain on a throwaway Postgres 15 shows
+it does not:
+
+```
+=== A: after the migrations in this repo
+ authenticated_can_execute = f
+```
+
+So the repo cannot explain the production ACL. Two facts settle where it came
+from:
+
+1. `main` contains neither `20261209010000_restore_...` nor this fix, yet
+   production carries their effect. The grant was applied by hand, outside CI.
+2. `wallet_credit` still has only `postgres` and `service_role`, so the
+   hand-applied change touched `wallet_debit` alone. A blanket grant would have
+   hit both.
+
+`20261209010000_restore_authenticated_private_invoker_targets_v1` also grants
+`authenticated` EXECUTE on `private.wallet_debit_internal`, which directly
+undoes `20261120010000_security_audit_hardening_v1`.
+
+### Is it exploitable
+Debit cannot mint balance: the body checks `auth.uid()`, requires a positive
+amount, and refuses when `available_balance < p_amount`. It is still not
+client-callable, because it books a `debit` row under a caller-chosen
+`idempotency_key` and `reference_type`. A client can write arbitrary ledger
+entries and desynchronise `wallet_ledger` from the orders meant to justify them.
+`anon` holding it is worse: unauthenticated callers reach the same path.
+
+### Fix
+`supabase/migrations/20261209020000_close_public_wallet_debit_v1.sql`
+
+- revoke EXECUTE on `public.wallet_debit` from `public, anon, authenticated`
+- revoke EXECUTE on `private.wallet_debit_internal` from the same roles
+- grant both to `service_role` only
+
+Safe to revoke the internal: the Flutter client has **0** call sites for either
+name, and every caller is SECURITY DEFINER (`create_order_paid`,
+`create_pending_order`, `pay_mini_program`, refund and settlement paths), so it
+runs as the owner and never consults the caller's grant.
+
+### Evidence
+Applied the real migration file to a throwaway `postgres:15` primed with the
+production ACL:
+
+```
+wallet_debit          | anon f | authenticated f | service_role t
+wallet_debit_internal | anon f | authenticated f | service_role t
+```
+
+Full rebuild from the repo alone, `tools/sandbox/run_ci.sh`:
+
+```
+applied=135 failed=9 tables=82
+rebuild within budget (9 <= 9)
+client-callable RPCs blocked by private grants: 13   (was 21)
+orders accepted: 1, rejected for stock: 1 (expected 1 and 1)
+```
+
+`tools/test_diagnose_private_grants.py`: 16 tests OK. Two are new and pin the
+guard both ways (an open money path fails the run, a closed one passes). The
+diagnostic now prints the ACL beside each verdict, because the boolean alone
+sent me down the wrong root cause.
+
+### Two defects found while verifying
+1. The diagnostic's new exit code was decorative. The workflow step ran
+   `python3 ... | tee`, so the step inherited `tee`'s status: the tool printed
+   `::error::money path open to clients: wallet_debit` and the job still
+   concluded **success**. Added `set -o pipefail`.
+2. `20261209010000_restore_...` granted
+   `private.driver_update_location(double precision, double precision)`, which
+   exists in production and in no migration, so the rebuild failed on it and
+   went from 9 to 10 failures. Replaced that line with a guarded grant that
+   only runs when the function exists. The drift stays unresolved and visible;
+   it just no longer breaks the build.
+
+### Not done, deliberately
+- Not merged. `apply-migrations.yml` runs on **push to main** and applies changed
+  migrations to the live database, so merging deploys. Deploying needs the
+  owner's explicit approval.
+- `private.driver_update_location` exists in production and in no migration.
+  Unresolved drift, recorded rather than guessed at.
+- 13 client-callable RPCs are still blocked on a private grant in the rebuild.
+  Fixing them means granting 13 more internals; that is the original security
+  decision and it is still the owner's to make.
+
+
+## Phase: production release for live deposit/purchase/delivery test (2026-12-08)
+
+**Decision change.** Earlier I reported 13 blocked client RPCs. That count was
+wrong for the production decision: 12 of the 13 are SECURITY DEFINER and work.
+The real figure is 15 broken in a clean rebuild, and `20261209010000` is what
+fixes them. Deleting that migration (my first instinct) raised the count to 15,
+so it was restored. What was removed is only its
+`private.wallet_debit_internal` grant, which re-armed the debit path that
+`20261209020000` closes in the same deploy. `create_order_paid` is SECURITY
+DEFINER, so it needs no caller grant.
+
+**Evidence (clean rebuild, postgres:15, repo alone):**
+```
+applied=135 failed=9 tables=82
+rebuild within budget (9 <= 9)
+client-callable RPCs blocked by private grants: 1   (list_couriers, by design)
+authenticated can create an order, open a wallet and file a deposit
+orders accepted: 1, rejected for stock: 1 (expected 1 and 1)
+0 ::error lines
+```
+
+**Grants after rebuild:** wallet_debit anon=f authenticated=f service_role=t;
+wallet_credit same; create_order / assign_order_driver / transition_order /
+create_order_paid / wallet_deposit_create / wallet_deposit_decide = authenticated ok.
+
+**Two broken tests fixed, not papered over:**
+- `purchase_scenario.sql` only set request.jwt.claim.* and ran as postgres, so it
+  passed with every grant wrong. Added `client_role_check.sql`, which does
+  `set local role authenticated` and is now a CI gate.
+- The sandbox stubbed `auth.uid()` without granting it to the API roles, so every
+  definer function failed locally with "permission denied for schema auth".
+  Granted in `bootstrap.sql`.
+
+**Gate proven to bite:** revoking the create_order_internal grant makes the new
+check fail with `permission denied for function create_order_internal`.
+
+**Production state before deploy:** 0 broken client RPCs, all 8 critical paths ok,
+`wallet_debit` OPEN to anon+authenticated (hand-granted out of band, not by any
+migration in the repo).

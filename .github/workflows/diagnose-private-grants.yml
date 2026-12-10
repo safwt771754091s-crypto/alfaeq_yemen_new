@@ -1,0 +1,53 @@
+name: Diagnose Private Grants
+
+# Read-only. Answers one question: in the live database, can an authenticated
+# client actually call the RPCs the storefront depends on?
+#
+# A public wrapper that delegates to a private function is listed by PostgREST
+# and passes has_function_privilege, but fails at run time when the private
+# target is not granted. PostgreSQL resolves inner references lazily, so the
+# breakage is invisible until a customer tries to buy something.
+#
+# Every statement is a SELECT and the tool enforces that itself. Nothing is
+# written, nothing is deployed.
+
+on:
+  workflow_dispatch:
+  # Manual only: this job uses a live Supabase management token.
+  # Never expose production credentials to pull-request code.
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    # PR events may still be declared by the default-branch workflow; skip them
+    # here so no live production token is ever exposed to pull-request code.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Report blocked RPCs and critical paths
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF || 'esvljorjykzgrpnrxnma' }}
+        # pipefail: without it the step reports tee's status, so a non-zero exit
+        # from the tool prints the ::error:: annotation and still passes the job.
+        run: |
+          set -o pipefail
+          python3 tools/diagnose_private_grants.py | tee /tmp/report.txt
+
+      - name: Summarise in the job output
+        if: always()
+        run: |
+          {
+            echo '### Private grants'
+            echo '```'
+            head -60 /tmp/report.txt 2>/dev/null || echo 'no report produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
