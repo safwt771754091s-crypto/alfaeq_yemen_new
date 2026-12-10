@@ -18,7 +18,15 @@ GRANT EXECUTE ON FUNCTION private.driver_application_cancel(uuid) TO authenticat
 GRANT EXECUTE ON FUNCTION private.driver_application_decide(uuid, boolean, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.driver_application_submit(text, text, text, text, text, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.driver_update_order(text, text, double precision, double precision) TO authenticated;
-GRANT EXECUTE ON FUNCTION private.ensure_driver_profile() TO authenticated;
+-- This helper exists in production but is not yet captured by the repo's
+-- baseline. Keep the grant conditional so a clean rebuild remains honest.
+DO $grant$
+BEGIN
+  IF to_regprocedure('private.ensure_driver_profile()') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.ensure_driver_profile() TO authenticated;
+  END IF;
+END
+$grant$;
 GRANT EXECUTE ON FUNCTION private.ensure_my_wallet_impl(text, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.merchant_application_cancel(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION private.merchant_application_decide(uuid, boolean, text) TO authenticated;
