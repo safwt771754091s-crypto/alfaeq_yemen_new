@@ -50,9 +50,12 @@ def assert_read_only(sql: str) -> None:
     if not statements:
         raise ValueError("empty statement")
     for statement in statements:
-        if statement.lower().startswith("with"):
-            continue
-        if not statement.lower().startswith("select"):
+        # CTEs are deliberately rejected. A WITH query can contain data-
+        # modifying statements (INSERT/UPDATE/DELETE/MERGE ... RETURNING),
+        # so checking only its first keyword is not a read-only guarantee.
+        # This diagnostic uses plain SELECT statements only.
+        keyword = statement.split(None, 1)[0].lower()
+        if keyword != "select":
             raise ValueError(f"refusing non-SELECT statement: {statement[:60]!r}")
 
 
