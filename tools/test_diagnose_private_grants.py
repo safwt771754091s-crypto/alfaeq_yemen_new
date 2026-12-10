@@ -18,8 +18,21 @@ class ReadOnlyGuardTest(unittest.TestCase):
     def test_accepts_a_plain_select(self):
         diag.assert_read_only("select 1")
 
-    def test_accepts_a_cte(self):
-        diag.assert_read_only("with x as (select 1) select * from x")
+    def test_rejects_a_read_only_cte(self):
+        with self.assertRaises(ValueError):
+            diag.assert_read_only("with x as (select 1) select * from x")
+
+    def test_rejects_a_data_modifying_cte(self):
+        with self.assertRaises(ValueError):
+            diag.assert_read_only(
+                "with changed as (delete from public.orders returning *) select * from changed"
+            )
+
+    def test_rejects_merge_cte(self):
+        with self.assertRaises(ValueError):
+            diag.assert_read_only(
+                "with changed as (update public.orders set status='paid' returning *) select * from changed"
+            )
 
     def test_rejects_a_write(self):
         for sql in (
