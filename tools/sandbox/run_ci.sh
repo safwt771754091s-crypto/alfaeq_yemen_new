@@ -49,6 +49,26 @@ COUNTS=/tmp/rebuild_counts.txt
       echo "$(basename "$f")|$(grep -m1 ERROR /tmp/mig.log | sed 's/psql:[^ ]* //')" >> "$FAILURES"
     fi
   done
+
+  echo "== wallet debit migration ACL regression =="
+  # Re-open the exact dangerous privilege in this disposable Postgres only,
+  # then execute the real migration file (not a hand-written simulation).
+  # This proves the migration itself closes inherited PUBLIC access while
+  # preserving the server-only public and private execution paths.
+  if psql_q -c "grant execute on function public.wallet_debit(numeric,text,text,text,text) to public" >/dev/null 2>&1 \
+     && psql_q -f "$ROOT/supabase/migrations/20261209020000_close_public_wallet_debit_v1.sql" >/tmp/wallet-migration.log 2>&1; then
+    wallet_acl=$(psql -tA -c "select has_function_privilege('anon','public.wallet_debit(numeric,text,text,text,text)','execute')::text || '|' || has_function_privilege('authenticated','public.wallet_debit(numeric,text,text,text,text)','execute')::text || '|' || has_function_privilege('service_role','public.wallet_debit(numeric,text,text,text,text)','execute')::text || '|' || has_function_privilege('authenticated','private.wallet_debit_internal(numeric,text,text,text,text)','execute')::text || '|' || has_function_privilege('service_role','private.wallet_debit_internal(numeric,text,text,text,text)','execute')::text")
+    echo "wallet ACL anon|authenticated|service_public|authenticated_internal|service_internal = $wallet_acl" | tee -a "$REPORT"
+    if [ "$wallet_acl" != "false|false|true|false|true" ]; then
+      echo "::error::wallet debit migration ACL mismatch: $wallet_acl"
+      status=1
+    fi
+  else
+    echo "::error::wallet debit migration failed in sandbox"
+    tail -20 /tmp/wallet-migration.log
+    status=1
+  fi
+
   tables=$(psql -tAc "select count(*) from information_schema.tables where table_schema='public'")
   echo "applied=$applied failed=$failed tables=$tables"
   echo "$applied $failed" > "$COUNTS"
