@@ -20,6 +20,9 @@ permissions:
 
 jobs:
   diagnose:
+    # PR events may still be declared by the default-branch workflow; skip them
+    # here so no live production token is ever exposed to pull-request code.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
