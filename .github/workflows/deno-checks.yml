@@ -11,6 +11,8 @@ on:
       - 'tools/test_dump_baseline_functions.py'
       - 'tools/find_undefined_functions.py'
       - 'tools/test_find_undefined_functions.py'
+      - 'tools/diagnose_private_grants.py'
+      - 'tools/test_diagnose_private_grants.py'
       - '.github/workflows/deno-checks.yml'
   workflow_dispatch:
 
@@ -45,6 +47,9 @@ jobs:
 
       - name: The undefined-function finder reports only real gaps
         run: python3 tools/test_find_undefined_functions.py
+
+      - name: The live grant diagnostic rejects every non-SELECT statement
+        run: python3 tools/test_diagnose_private_grants.py
 
   automation-worker:
     runs-on: ubuntu-latest
