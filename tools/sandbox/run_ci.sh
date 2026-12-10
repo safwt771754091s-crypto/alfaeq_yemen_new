@@ -22,6 +22,8 @@ KNOWN_FAILURE_BUDGET=9
 psql_q() { psql -v ON_ERROR_STOP=1 -q "$@"; }
 
 COUNTS=/tmp/rebuild_counts.txt
+WALLET_ACL_FAILURE=/tmp/wallet_acl_failed
+rm -f "$WALLET_ACL_FAILURE"
 : > "$COUNTS"
 
 {
@@ -61,12 +63,12 @@ COUNTS=/tmp/rebuild_counts.txt
     echo "wallet ACL anon|authenticated|service_public|authenticated_internal|service_internal = $wallet_acl" | tee -a "$REPORT"
     if [ "$wallet_acl" != "false|false|true|false|true" ]; then
       echo "::error::wallet debit migration ACL mismatch: $wallet_acl"
-      status=1
+      touch "$WALLET_ACL_FAILURE"
     fi
   else
     echo "::error::wallet debit migration failed in sandbox"
     tail -20 /tmp/wallet-migration.log
-    status=1
+    touch "$WALLET_ACL_FAILURE"
   fi
 
   tables=$(psql -tAc "select count(*) from information_schema.tables where table_schema='public'")
@@ -80,6 +82,9 @@ if [ -z "${failed:-}" ]; then
   exit 1
 fi
 status=0
+if [ -f "$WALLET_ACL_FAILURE" ]; then
+  status=1
+fi
 
 if [ "${failed:-999}" -gt "$KNOWN_FAILURE_BUDGET" ]; then
   echo "::error::rebuild regressed: $failed failing migrations, budget is $KNOWN_FAILURE_BUDGET"
