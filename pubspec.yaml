@@ -11,7 +11,7 @@ dependencies:
   supabase_flutter: ^2.18.3
   google_sign_in: ^7.2.0
   geolocator: ^14.0.2
-  flutter_map: ^8.3.2
+  flutter_map: ^8.4.0
   latlong2: ^0.10.1
   file_picker: ^13.4.1
   excel: ^4.0.6
